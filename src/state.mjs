@@ -3,39 +3,16 @@
 
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { readdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { assertConfiguredRuntime, removeHermeticContainer } from './hermetic.mjs';
+import { isActiveProcessAlive, isProcessAlive, readActiveProcess, readLockOwner } from './run-lock.mjs';
 import { MANIFEST_VERSION, Manifest } from './manifest.mjs';
 
 export const STATE_SCHEMA_VERSION = 1;
 
 function newRunId() {
   return `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
-}
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-function isProcessGroupAlive(groupId) {
-  if (process.platform === 'win32' || !Number.isInteger(groupId) || groupId <= 0 || groupId === process.pid)
-    return false;
-  try {
-    process.kill(-groupId, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-function isActiveProcessAlive(activeProcess) {
-  return isProcessGroupAlive(activeProcess?.processGroupId) || isProcessAlive(activeProcess?.pid);
 }
 
 async function pathExists(path) {
@@ -47,57 +24,12 @@ async function pathExists(path) {
   }
 }
 
-async function readActiveProcess(dir) {
-  try {
-    return JSON.parse(await readFile(join(dir, 'active-command.json'), 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
-    throw error;
-  }
-}
-
 function lockOwnerName(lockToken) {
   return `owner-${lockToken.pid}-${lockToken.token}`;
 }
 
 function lockOwnerPath(lockPath, lockToken) {
   return join(lockPath, lockOwnerName(lockToken));
-}
-
-function parseLockOwner(name) {
-  const match = /^owner-(\d+)-([0-9a-f-]+)$/.exec(name);
-  if (!match) return null;
-  return { pid: Number(match[1]), token: match[2] };
-}
-
-function unreadableLockError(path) {
-  return new Error(`Run already active; lock directory "${path}" is unreadable or stale.`);
-}
-
-async function readLockOwner(lockPath) {
-  let entries;
-  try {
-    entries = await readdir(lockPath);
-  } catch (error) {
-    if (error.code === 'ENOENT') throw error;
-    throw unreadableLockError(lockPath);
-  }
-
-  const owners = entries.filter((entry) => parseLockOwner(entry));
-  const temporaryEntries = entries.filter((entry) => entry.endsWith('.tmp'));
-  if (entries.length === 0) return null;
-  if (owners.length !== 1 || owners.length + temporaryEntries.length !== entries.length) {
-    throw unreadableLockError(lockPath);
-  }
-
-  const owner = parseLockOwner(owners[0]);
-  try {
-    JSON.parse(await readFile(join(lockPath, owners[0]), 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') throw error;
-    throw unreadableLockError(lockPath);
-  }
-  return { ...owner, path: join(lockPath, owners[0]) };
 }
 
 function validateSchema(data, source) {
@@ -171,7 +103,13 @@ export class RunState {
     runsDir,
     slug,
     seed,
-    { readOnly = false, create = !readOnly, resume = false, lock = !readOnly } = {},
+    {
+      readOnly = false,
+      create = !readOnly,
+      resume = false,
+      lock = !readOnly,
+      runtimes = new Set(['docker', 'podman']),
+    } = {},
   ) {
     const dir = join(runsDir, slug);
     const freshData = {
@@ -187,7 +125,7 @@ export class RunState {
     let lockToken = null;
     try {
       if (create) await mkdir(dir, { recursive: true });
-      if (lock && create) lockToken = await RunState.acquireLock(dir, freshData.runId);
+      if (lock && create) lockToken = await RunState.acquireLock(dir, freshData.runId, runtimes);
 
       let data = freshData;
       if (create) {
@@ -238,14 +176,14 @@ export class RunState {
     }
   }
 
-  static async acquireLock(dir, runId) {
+  static async acquireLock(dir, runId, runtimes = new Set(['docker', 'podman'])) {
     const path = join(dir, 'lock');
     const lockToken = { pid: process.pid, startedAt: new Date().toISOString(), runId, token: randomUUID() };
     const contents = `${JSON.stringify(lockToken, null, 2)}\n`;
     while (true) {
       try {
         await publishLock(path, lockToken, contents);
-        return lockToken;
+        break;
       } catch (error) {
         // POSIX rejects a rename onto the existing (non-empty) lock directory
         // with EEXIST/ENOTEMPTY — the signal that the lock is already held.
@@ -285,7 +223,7 @@ export class RunState {
       }
 
       const activeProcess = await readActiveProcess(dir);
-      if (isActiveProcessAlive(activeProcess)) {
+      if (!activeProcess?.container && isActiveProcessAlive(activeProcess)) {
         throw new Error(
           `Run still has an active command for "${dir}" (pid ${activeProcess.pid}); wait for it to finish before resuming.`,
         );
@@ -299,12 +237,33 @@ export class RunState {
       }
       try {
         await atomicWrite(lockOwnerPath(path, lockToken), contents);
-        return lockToken;
+        break;
       } catch (writeError) {
         await RunState.releaseLock(dir, lockToken);
         throw writeError;
       }
     }
+    try {
+      await RunState.recoverCommand(dir, runtimes);
+      return lockToken;
+    } catch (error) {
+      if (!(await readActiveProcess(dir))?.container) await RunState.releaseLock(dir, lockToken);
+      throw error;
+    }
+  }
+
+  static async recoverCommand(dir, runtimes) {
+    const activeProcess = await readActiveProcess(dir);
+    if (activeProcess?.container) {
+      assertConfiguredRuntime(activeProcess.container, runtimes);
+      await removeHermeticContainer(activeProcess.container);
+    }
+    if (isActiveProcessAlive(activeProcess)) {
+      throw new Error(
+        `Run still has an active command for "${dir}" (pid ${activeProcess.pid}); wait for it to finish before resuming.`,
+      );
+    }
+    if (activeProcess) await rm(join(dir, 'active-command.json'), { force: true });
   }
 
   static async releaseLock(dir, lockToken) {
@@ -325,6 +284,7 @@ export class RunState {
   installExitHandler() {
     this.exitHandler = () => {
       try {
+        if (existsSync(join(this.dir, 'active-command.json'))) return;
         if (!readdirSync(this.lockPath).includes(lockOwnerName(this.lockToken))) return;
         const releasedPath = `${this.lockPath}.released-${this.lockToken.token}`;
         renameSync(this.lockPath, releasedPath);
@@ -448,6 +408,6 @@ export class RunState {
     if (this.exitHandler) process.removeListener('exit', this.exitHandler);
     const lockToken = this.lockToken;
     this.lockToken = null;
-    await RunState.releaseLock(this.dir, lockToken);
+    if (!(await readActiveProcess(this.dir))?.container) await RunState.releaseLock(this.dir, lockToken);
   }
 }

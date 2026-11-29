@@ -1,9 +1,9 @@
 /** @typedef {import('./types.js').Summary} Summary */
 
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { computeRunMetrics, readRunManifest } from './metrics.mjs';
 import { runLoop } from './pipeline.mjs';
@@ -95,21 +95,26 @@ export async function runEvalCell({ task, config, baseDir }) {
   await git(root, 'config', 'user.email', 'eval@example.com');
   await git(root, 'config', 'user.name', 'Eval Harness');
   await writeTaskFiles(root, task.files);
-  // The loop writes its run state (manifest, logs, lock files) under .loop/
-  // inside the repo it's driving; without ignoring it, that bookkeeping shows
-  // up as untracked changes and trips the implement/review clean-tree check.
-  if (!task.files?.['.gitignore']) await writeFile(join(root, '.gitignore'), '.loop/\n');
   await git(root, 'add', '.');
   await git(root, 'commit', '-m', 'chore: init eval fixture');
 
-  await writeFile(join(root, 'loop.config.mjs'), resolveConfigSource(task, config));
-  const taskFile = join(root, 'TASK.md');
+  const inputs = await mkdtemp(join(baseDir ?? tmpdir(), 'aloop-eval-inputs-'));
+  // Keep configSource imports relative to the fixture, and preserve any
+  // task-owned config at the conventional path.
+  const configName =
+    task.files && Object.hasOwn(task.files, 'loop.config.mjs') ? `.${basename(inputs)}.config.mjs` : 'loop.config.mjs';
+  const configPath = join(root, configName);
+  const taskFile = join(inputs, 'TASK.md');
+  await appendFile(join(root, '.git', 'info', 'exclude'), `\n/.loop/\n/${configName}\n`);
+  await writeFile(configPath, resolveConfigSource(task, config));
   await writeFile(taskFile, task.task ?? '');
 
   let summary = null;
   let error = null;
   try {
-    summary = await runLoop({ args: { taskFile, cwd: root, name: task.id, yes: true, ...(config.runArgs ?? {}) } });
+    summary = await runLoop({
+      args: { taskFile, config: configPath, cwd: root, name: task.id, yes: true, ...(config.runArgs ?? {}) },
+    });
   } catch (caught) {
     error = caught;
   }

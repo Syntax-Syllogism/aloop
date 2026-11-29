@@ -228,6 +228,7 @@ export function gitlabBackend(options = {}) {
       headRefOid: mr.sha,
       isDraft: mr.draft ?? mr.work_in_progress ?? false,
       number: Number(mr.iid),
+      state: mr.state === 'opened' ? 'OPEN' : mr.state?.toUpperCase(),
     };
   }
 
@@ -272,7 +273,7 @@ export function gitlabBackend(options = {}) {
 
     async update({ remote, branch, title, body, bodyFilePath, draft }) {
       const { host, project, mr } = await mergeRequest(remote, branch);
-      if (!mr) throw new PublishError(`No GitLab merge request exists for branch ${branch}.`);
+      if (mr?.state !== 'opened') throw new PublishError(`No open GitLab merge request exists for branch ${branch}.`);
       const iid = Number(mr.iid);
       if (!Number.isInteger(iid)) throw new PublishError(`GitLab merge request for branch ${branch} has no valid IID.`);
       await transport.updateMergeRequest({

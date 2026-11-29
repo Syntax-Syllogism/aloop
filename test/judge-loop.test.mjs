@@ -358,3 +358,30 @@ test('resume skips the judge when legacy review entries lack previous blockers a
   assert.ok(lines.includes('  judge (round 2): skipped (no previous blocking findings)'));
   assert.ok(manifest.phases.slice(skippedIndex + 1).some((entry) => entry.phase === 'address' && entry.round === 2));
 });
+
+test('rerunning review clears override findings and cached judge decisions when the new verdict approves', async () => {
+  const { root, taskFile, bin } = await judgeFixture({ onRepeat: 'continue' });
+  const run = (extra = {}) =>
+    withFixturePath(bin, () => runLoop({ args: { taskFile, cwd: root, yes: true, ...extra } }));
+  const first = await run();
+  assert.equal(first.stalled, null);
+  const open = () => RunState.open(join(root, '.loop/runs'), 'task', {}, { resume: true, lock: false });
+  const overridden = await open();
+  assert.ok(overridden.data.judgements.review[2]);
+  assert.equal(overridden.data.unresolvedFindings.length, 1);
+
+  await writeFile(
+    join(bin, 'claude'),
+    `#!/bin/sh
+prompt=$([ "$1" = --version ] || cat)
+verdict_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*write this JSON to \`\\([^\`]*\\)\`.*/\\1/p')
+if [ -n "$verdict_path" ]; then printf '%s' '{"verdict":"APPROVED","blocking":[]}' > "$verdict_path"; fi
+`,
+  );
+  const resumed = await run({ resume: true, from: 'review' });
+  assert.equal(resumed.stalled, null);
+  const approved = await open();
+  assert.deepEqual(approved.data.unresolvedFindings, []);
+  assert.equal(approved.data.judgements.review, undefined);
+  assert.equal(publishingAttestation(approved, await git(root, 'rev-parse', 'HEAD')), null);
+});

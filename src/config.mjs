@@ -244,6 +244,18 @@ export function normalizeCommandList(list, { label, platform } = {}) {
   return list.map((entry, index) => normalizeCommandEntry(entry, { label, index, platform }));
 }
 
+export function formatCommands(commands, label) {
+  return normalizeCommandList(commands, { label })
+    .map(({ display }) => display)
+    .join(' && ');
+}
+
+function validateMaxRounds(value, label) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+}
+
 function toPhase(entry, index) {
   if (typeof entry === 'string') {
     const builtin = builtinPhases[entry];
@@ -281,6 +293,12 @@ function toPhase(entry, index) {
   phase.retry = { maxAttempts: 1, ...phase.retry };
   if (!Number.isInteger(phase.retry.maxAttempts) || phase.retry.maxAttempts < 1) {
     throw new Error(`Phase "${phase.name}" has an invalid retry.maxAttempts; expected a positive integer.`);
+  }
+  for (const [field, value] of [
+    ['maxRounds', phase.maxRounds],
+    ['retry.maxRounds', phase.retry.maxRounds],
+  ]) {
+    if (value !== undefined) validateMaxRounds(value, `Phase "${phase.name}" ${field}`);
   }
   return phase;
 }
@@ -591,8 +609,8 @@ async function importConfigFile(cwd, configPath) {
  */
 export async function loadRunsDir(cwd, configPath) {
   const configured = await importConfigFile(cwd, configPath);
-  const runsDir = configured.runsDir ?? defaults.runsDir;
-  if (typeof runsDir !== 'string' || !runsDir) {
+  const runsDir = configured.runsDir === undefined ? defaults.runsDir : configured.runsDir;
+  if (typeof runsDir !== 'string' || !runsDir.trim()) {
     throw new Error('`runsDir` must be a non-empty string.');
   }
   return runsDir;
@@ -625,6 +643,16 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
     engines: { ...defaults.engines, ...configured.engines, ...overrides.engines },
     judges: { ...defaults.judges, ...configured.judges, ...overrides.judges },
   };
+  validateMaxRounds(merged.maxRounds, '`maxRounds`');
+  if (!Number.isInteger(merged.timeoutMs) || merged.timeoutMs < 0 || merged.timeoutMs > 2_147_483_647) {
+    throw new Error('`timeoutMs` must be an integer from 0 (disabled) to 2147483647.');
+  }
+  if (typeof merged.worktrees !== 'boolean') throw new Error('`worktrees` must be a boolean.');
+  for (const field of ['baseBranch', 'branchPrefix', 'runsDir']) {
+    if (typeof merged[field] !== 'string' || (field !== 'branchPrefix' && !merged[field].trim())) {
+      throw new Error(`\`${field}\` must be a ${field === 'branchPrefix' ? '' : 'non-empty '}string.`);
+    }
+  }
   if (!merged.judges || typeof merged.judges !== 'object' || Array.isArray(merged.judges))
     throw new Error('`judges` must be an object.');
   merged.judges = Object.fromEntries(

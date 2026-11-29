@@ -23,11 +23,12 @@ if (prompt.includes(marker)) {
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, files[rel]);
   }
-  execFileSync('git', ['add', '-A']);
+  execFileSync('git', ['add', '--', ...Object.keys(files)]);
   execFileSync('git', ['commit', '-m', ${JSON.stringify(task.fix.message)}]);
 }
 `;
-  return `export default {
+  return `import './greet.js';
+export default {
   gate: ${JSON.stringify(task.gate ?? [])},
   worktrees: false,
   phases: ['implement', 'gate', 'review'],
@@ -61,6 +62,7 @@ async function silently(fn) {
 const correctTask = {
   id: 'greet-correct',
   files: {
+    '.gitignore': '# task-owned ignore rules\n',
     'greet.js': 'module.exports = () => "TODO";\n',
     'gate-check.js': `
 const greet = require('./greet.js');
@@ -73,7 +75,10 @@ if (greet() !== 'hello') process.exit(1);
   },
   task: 'Make greet.js return "hello".',
   gate: ['node gate-check.js'],
-  heldOutCheck: ['node hidden-check.js'],
+  heldOutCheck: [
+    'node hidden-check.js',
+    `node -e "if (require('node:child_process').execFileSync('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], {encoding: 'utf8'}).trim() !== 'greet.js') process.exit(1)"`,
+  ],
   fix: { files: { 'greet.js': 'module.exports = () => "hello";\n' }, message: 'feat: implement greet' },
 };
 

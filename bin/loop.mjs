@@ -20,7 +20,13 @@ import {
 } from '../src/operations.mjs';
 import { computeRunMetrics } from '../src/metrics.mjs';
 import { runLoop } from '../src/pipeline.mjs';
-import { COMMAND_MANUALS, listGuides, renderCommandManual, renderGuide, suggestHelpTopics } from '../src/help-topics.mjs';
+import {
+  COMMAND_MANUALS,
+  listGuides,
+  renderCommandManual,
+  renderGuide,
+  suggestHelpTopics,
+} from '../src/help-topics.mjs';
 
 /** @typedef {import('../src/types.js').OperationalOutput} OperationalOutput */
 /** @typedef {import('../src/types.js').OperationalResult} OperationalResult */
@@ -41,10 +47,7 @@ const commands = new Set([
 ]);
 
 const OPTION_BLOCKS = {
-  general: [
-    '  -h, --help              Show this help',
-    '      --version           Print the package version',
-  ],
+  general: ['  -h, --help              Show this help', '      --version           Print the package version'],
   operational: [
     '      --json              Emit machine-readable JSON',
     '      --metrics           Include per-run metrics in list output',
@@ -84,10 +87,7 @@ const OPTION_BLOCKS = {
     '      --preset <name>     Seed init from a bundled preset (e.g. work-item)',
     '      --force             Overwrite existing scaffold files',
   ],
-  help: [
-    '  -a, --all               List commands and guides',
-    '  -g, --guides            List guides only',
-  ],
+  help: ['  -a, --all               List commands and guides', '  -g, --guides            List guides only'],
   run: [
     '  -t, --task <text>       Inline task description',
     '  -f, --task-file <path>  Path to a task/plan/spec file',
@@ -120,16 +120,40 @@ const OPTION_BLOCKS = {
 
 const COMMAND_HELP = {
   list: { usage: 'list', summary: 'List persisted runs', optionGroups: ['config', 'list'] },
-  status: { usage: 'status <name>', summary: 'Show current phase, verdict, and metrics', optionGroups: ['config', 'json'] },
-  inspect: { usage: 'inspect <name>', summary: 'Show manifest, phase evidence, and metrics', optionGroups: ['config', 'json'] },
-  replay: { usage: 'replay <name>', summary: 'Verify recorded prompt inputs and show phase transitions', optionGroups: ['config', 'json'] },
+  status: {
+    usage: 'status <name>',
+    summary: 'Show current phase, verdict, and metrics',
+    optionGroups: ['config', 'json'],
+  },
+  inspect: {
+    usage: 'inspect <name>',
+    summary: 'Show manifest, phase evidence, and metrics',
+    optionGroups: ['config', 'json'],
+  },
+  replay: {
+    usage: 'replay <name>',
+    summary: 'Verify recorded prompt inputs and show phase transitions',
+    optionGroups: ['config', 'json'],
+  },
   metrics: { usage: 'metrics', summary: 'Show aggregate metrics across runs', optionGroups: ['config', 'json'] },
   cancel: { usage: 'cancel <name>', summary: 'Stop a run and release its lock', optionGroups: ['config', 'json'] },
-  clean: { usage: 'clean', summary: 'Preview/remove completed runs older than 30 days', optionGroups: ['config', 'clean'] },
+  clean: {
+    usage: 'clean',
+    summary: 'Preview/remove completed runs older than 30 days',
+    optionGroups: ['config', 'clean'],
+  },
   doctor: { usage: 'doctor', summary: 'Check configuration and local tooling', optionGroups: ['doctor'] },
-  watch: { usage: 'watch [names...]', summary: 'Stream run status/phase/judge-decision changes as NDJSON', optionGroups: ['config', 'watch'] },
+  watch: {
+    usage: 'watch [names...]',
+    summary: 'Stream run status/phase/judge-decision changes as NDJSON',
+    optionGroups: ['config', 'watch'],
+  },
   init: { usage: 'init', summary: 'Scaffold loop.config.mjs and .loop/prompts', optionGroups: ['init', 'json'] },
-  help: { usage: 'help [command|guide]', summary: 'Show full command manuals and documentation guides', optionGroups: ['help'] },
+  help: {
+    usage: 'help [command|guide]',
+    summary: 'Show full command manuals and documentation guides',
+    optionGroups: ['help'],
+  },
   run: { usage: 'run', summary: 'Start or resume a run (the default)', optionGroups: ['run'] },
 };
 
@@ -202,7 +226,8 @@ export function parseLoopArgs(argv) {
   if (command === 'help') {
     if (positionals.length > 1) throw new Error('help accepts at most one command or guide');
     if (values.all && values.guides) throw new Error('--all and --guides are mutually exclusive');
-    if ((values.all || values.guides) && positionals.length) throw new Error('--all and --guides do not accept a topic');
+    if ((values.all || values.guides) && positionals.length)
+      throw new Error('--all and --guides do not accept a topic');
     return { command, helpTopic: positionals[0], helpAll: values.all, helpGuides: values.guides };
   }
   const maxRounds = values['max-rounds'] ? Number(values['max-rounds']) : undefined;
@@ -252,7 +277,8 @@ export function parseLoopArgs(argv) {
     throw new Error(`${command} requires exactly one run name`);
   }
   if (
-    command !== 'run' && command !== 'help' &&
+    command !== 'run' &&
+    command !== 'help' &&
     command !== 'watch' &&
     !['status', 'inspect', 'replay', 'cancel'].includes(command) &&
     positionals.length
@@ -333,8 +359,8 @@ export function usage() {
     'Usage: aloop [command] [options]',
     '',
     'Commands:',
-    ...Object.values(COMMAND_HELP).map(({ usage: commandUsageText, summary }) =>
-      `  ${commandUsageText.padEnd(24)}${summary}`,
+    ...Object.values(COMMAND_HELP).map(
+      ({ usage: commandUsageText, summary }) => `  ${commandUsageText.padEnd(24)}${summary}`,
     ),
     '',
     'General options:',
@@ -706,6 +732,7 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
       output.log(`Removed ${result.removed.length} run(s).`);
       for (const detail of result.details) {
         const notes = [];
+        if (detail.worktree === 'retained') notes.push('run retained because another run uses its worktree');
         if (detail.worktree === 'missing') notes.push('worktree already gone');
         if (detail.worktree === 'unregistered-dir') notes.push('unregistered directory kept');
         if (detail.branch === 'deleted') notes.push('branch deleted');

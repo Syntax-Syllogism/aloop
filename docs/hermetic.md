@@ -66,7 +66,11 @@ The `publish` phase is owned by the driver and doesn't run inside the container.
 
 An enabled agent or gate has no network unless its phase declares one. This is separate from the phase permission level. Permissions control mounted paths and worktree writes. Hermetic settings control the runtime boundary and environment.
 
-A hermetic command receives only `PATH` and the environment names you declared. Secrets must exist in the host environment before publish starts. Their values, along with other declared values, are forwarded, and never written to logs, manifests, or snapshots.
+The Docker or Podman launcher inherits the host environment so it can locate the configured daemon or context. The container inherits the image's environment, including its `PATH`, and receives only the declared host variables. To forward the host's `PATH`, explicitly list `PATH` in `env`. The host publish process receives its execution `PATH` and the declared variables, including any required secrets. The runner records variable names only.
+
+## Container cleanup
+
+Each invocation gets its own container name and an init process. The active command record keeps the runtime and container name. After a timeout, cancellation, or interrupted run, aloop removes the container and verifies its absence before retrying or releasing the run lock. If the runtime cannot verify removal, the active command record and lock are kept for recovery. Run `cancel` or `--resume` with the original loop configuration and runtime context.
 
 ## Run evidence
 

@@ -1,6 +1,6 @@
 ---
 title: Agentic loop runner
-description: "The full aloop reference: usage, configuration, phases, the verdict contract, stopping conditions, prompts, and isolation."
+description: 'The full aloop reference: usage, configuration, phases, the verdict contract, stopping conditions, prompts, and isolation.'
 ---
 
 # Agentic loop runner
@@ -310,6 +310,8 @@ To move an interrupted run to another executable, use `--resume --engine <name> 
 
 ### Remote, publishing, and setup
 
+Set `maxRounds` and any phase-level or `retry.maxRounds` limit to a positive integer. `timeoutMs` accepts whole milliseconds up to 2,147,483,647, with `0` disabling the timeout. `worktrees` accepts a boolean. `baseBranch` and `runsDir` accept non-empty strings, and `branchPrefix` can be an empty string.
+
 `remote` is where the `publish` phase pushes. If unset, aloop detects one and prefers `origin`. Set it explicitly in any repo with several remotes, since pushing a feature branch to the wrong one can't be undone by the run. A configured remote that doesn't exist fails before any phase runs.
 
 `publish` defaults to `{ backend: 'github', draft: true }`. The bundled GitHub and GitLab backends need signed-in `gh` and `glab` CLIs. Both push without force, then verify the remote branch SHA and the PR or MR URL, number, base, head SHA, and draft state. To use your own, set `publish.backend` to an object with `precheck`, `view`, `create`, and `update`. See [Publishing](publishing.md) for backend setup, the description format, the operation contract, and failure behavior.
@@ -359,17 +361,17 @@ Budget stalls can be resumed. An unchanged limit stalls again before any more wo
 
 Every normalized phase has a `permissions` array with values from `read-only`, `write-worktree`, and `publish`. Unknown values are rejected. A custom phase that omits the field or gives an empty array defaults to `read-only`. A custom phase with `kind: 'publish'` defaults to `publish`.
 
-| Permission       | Built-in phases                    | Agent access and behavior                                                                                                                                                                                                                 |
-| ---------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read-only`      | `gate`, `review`, `pr-description` | Agent phases run from a disposable read-only source snapshot of the saved worktree. They can write only the run artifacts, plus the task-file artifact directory for the verdict/review phase. Shell gates don't invoke an agent adapter. |
-| `write-worktree` | `implement`, `docs`, `address`     | Agent phases may modify and commit the worktree. The adapter receives the run directory and any task-file directory the phase needs.                                                                                                      |
-| `publish`        | `publish`                          | Publishing is owned by the driver and doesn't invoke an agent.                                                                                                                                                                            |
+| Permission       | Built-in phases                    | Agent access and behavior                                                                                                                                                                                                                                                                            |
+| ---------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read-only`      | `gate`, `review`, `pr-description` | Agent phases start in a disposable source snapshot. Adapters receive the requested artifact directories. With hermetic execution, source mounts are read-only and the run artifact directory remains writable. Review may also receive a writable task-file artifact directory outside the checkout. |
+| `write-worktree` | `implement`, `docs`, `address`     | Agent phases may modify and commit the worktree. The adapter receives the run directory and any task-file directory the phase needs.                                                                                                                                                                 |
+| `publish`        | `publish`                          | Publishing is owned by the driver and doesn't invoke an agent.                                                                                                                                                                                                                                       |
 
 If an array holds more than one value, the most restrictive wins: `read-only`, then `write-worktree`, then `publish`. An absent or unrecognized request resolves to `read-only` for the adapter. That way an incomplete custom descriptor can't gain write access.
 
 The runner gives an agent adapter `permissions`, `artifactOnly`, and a permission-filtered `addDirs` list. For artifact-only invocations, the working directory is the disposable source snapshot, and the only writable added directories are the run directory and any task-file directory the phase requires.
 
-The built-in adapters use their write-capable headless mode in every case, so the verdict, review, and PR-description files can be written. That's Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--mode accept-edits` with `--dangerously-skip-permissions`, and Gemini `--approval-mode yolo` with `--skip-trust`. The read-only guarantee comes from the snapshot and the artifact-only directories, not from these flags.
+The built-in adapters use their write-capable headless mode in every case, so the verdict, review, and PR-description files can be written. That's Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--mode accept-edits` with `--dangerously-skip-permissions`, and Gemini `--approval-mode yolo` with `--skip-trust`. Host execution provides no filesystem sandbox for auto-approve engines. The snapshot has no origin remote, and aloop checks the real repository's HEAD, refs, and worktree status after artifact-only agents run. Enable hermetic mode when filesystem enforcement is required.
 
 A custom adapter gets the same `cwd` and `addDirs` contract. It must map `permissions` to its own sandbox and approval flags, and aloop can't verify them. Its process is still subject to the driver's post-review tree check.
 

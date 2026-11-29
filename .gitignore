@@ -59,4 +59,6 @@ release.config.mjs
 # Anchored to the repo root so it only strips top-level local configs and not
 # the committed presets/work-item/loop.config.mjs (imported by the test suite).
 /loop.config.mjs
-*.loop-config.mjs
+/private-loop-configs/
+/*.loop-config.mjs
+/*-loop.config.mjs

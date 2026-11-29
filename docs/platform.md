@@ -77,10 +77,11 @@ some-task-source fetch 123 | aloop --task-file - --name my-spec --yes
 
 ## Verification
 
-`test/platform.test.mjs` covers the platform seams, and `test/loop.test.mjs` covers the structured and per-platform command model. CI runs three jobs:
+`test/platform.test.mjs` covers the platform seams, and `test/loop.test.mjs` covers the structured and per-platform command model. `.github/workflows/ci.yml` runs four jobs:
 
-- The full regression suite on Ubuntu.
-- A Git Bash Windows job, run through the runner's Bash shell. It runs the native Windows platform suite, including a real `.cmd` launch through `ComSpec`, with Git Bash's `sh` present.
-- A `windows-native` job. It strips Git's `usr\bin` from `PATH`, asserts that `sh` can't be found, then runs the same platform suite and the command-model tests entirely under `pwsh`.
+- `ci` runs on Ubuntu and Windows. Ubuntu runs the full suite. Windows runs `test/platform.test.mjs` and `test/operations.test.mjs` through the runner's Bash shell, with Git Bash's `sh` on `PATH`, so the platform suite includes a real `.cmd` launch through `ComSpec`.
+- `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the platform suite and a named subset of the command-model tests in `test/loop.test.mjs`.
+- `public-tree` runs `.github/scripts/check-public-tree.mjs` against the public release tree.
+- `hermetic-linux` builds a small Alpine image with Git, sets `ALOOP_HERMETIC_RUNTIME=docker` and `ALOOP_HERMETIC_IMAGE`, and runs the "real hermetic runtime" test in `test/loop.test.mjs`.
 
-POSIX-only integration fixtures (bash-syntax gate and setup strings) run only on Ubuntu.
+POSIX-only integration fixtures (bash-syntax gate and setup strings) run only in the Ubuntu full suite, because the Windows jobs run subsets.

@@ -12,7 +12,7 @@ function fakeChild(pid = 1234) {
   child.pid = pid;
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
-  child.stdin = { end() {} };
+  child.stdin = new PassThrough();
   child.kill = () => {
     child.directlyKilled = true;
     child.emit('close', null, 'SIGKILL');
@@ -238,6 +238,16 @@ test('Windows executable argv passes through untouched', async () => {
     },
   });
   assert.deepEqual(call, { command: 'C:\\Tools\\claude.exe', args: ['line one\nline two'] });
+});
+
+test('runCommand surfaces unexpected child stdin errors', async () => {
+  const child = fakeChild();
+  const error = Object.assign(new Error('stdin write failed'), { code: 'EIO' });
+  const result = runCommand('agent', [], { platform: 'linux', spawnImpl: () => child });
+
+  child.stdin.destroy(error);
+
+  await assert.rejects(result, (rejection) => rejection === error);
 });
 
 test(

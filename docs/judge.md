@@ -212,7 +212,7 @@ Write a `command` judge that follows the generic protocol, or pass a `judge` fun
 
 ## Observability
 
-Each judge decision is a manifest entry with role `judge`, including skipped decisions (`decision.skipped` holds the reason, such as `too many blockers`). For an invoked judge, the entry records the transport, the matches and unmatched ids, the action taken (`stall`, `continue`, or `keep going`), the duration, and any failure. Judgements are cached in run state by phase, round, and reviewed SHA, so a resume on the same SHA doesn't invoke the judge again. See [Run state and recovery](run-state.md).
+Each judge decision is a manifest entry with role `judge`, including skipped decisions (`decision.skipped` holds the reason, such as `too many blockers`). For an invoked judge, the entry records the transport, the matches and unmatched ids, the action taken (`stall`, `continue`, or `keep going`), the duration, and any failure. Judgements are cached in run state by phase, round, and reviewed SHA, so a resume on the same SHA doesn't invoke the judge again. Invalidating a phase drops the cached judgements for it and every later phase, so the next review gets a fresh judge decision. Unresolved findings are cleared when the invalidated range includes the verdict phase. See [Run state and recovery](run-state.md).
 
 Each decision, and each `review-override` that continues with unresolved findings, prints one line in the run log and in quiet mode:
 

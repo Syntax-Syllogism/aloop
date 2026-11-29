@@ -17,9 +17,15 @@ import {
 } from './adapters.mjs';
 import { agentDiagnostic, diagnoseAgents, inlineAgentPrompt, resolveAgentDefinition } from './agents.mjs';
 import { resolveShell, runCommand } from './command.mjs';
-import { loadConfig, normalizeCommandEntry } from './config.mjs';
+import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList } from './config.mjs';
 import { GitFacade } from './git.mjs';
-import { hermeticEnvironment, hermeticInvocation, hermeticSnapshot } from './hermetic.mjs';
+import {
+  hermeticEnvironment,
+  hermeticInvocation,
+  hermeticRuntimes,
+  hermeticSnapshot,
+  runPhaseCommand,
+} from './hermetic.mjs';
 import { canonicalizeConfig, hashConfig, hashText } from './manifest.mjs';
 import { computeRunMetrics } from './metrics.mjs';
 import { publish } from './publish.mjs';
@@ -173,6 +179,7 @@ async function createSourceSnapshot(ctx) {
     if (!(await snapshotGit.localBranchExists(ctx.baseBranch))) {
       await snapshotGit.run(['branch', ctx.baseBranch, await ctx.git.revParse(ctx.baseBranch)]);
     }
+    await snapshotGit.run(['remote', 'remove', 'origin']);
     return {
       path: snapshot,
       cleanup: () => rm(temporaryRoot, { recursive: true, force: true }),
@@ -196,7 +203,15 @@ function phaseInvocation(phase, ctx, { command, args, cwd, mounts }) {
     command,
     args,
     cwd,
-    mounts,
+    mounts: [
+      ...mounts,
+      ...(ctx.dryRun
+        ? []
+        : [
+            { path: ctx.activeProcessPath, mode: 'ro' },
+            { path: ctx.state.lockPath, mode: 'ro' },
+          ]),
+    ],
   });
 }
 
@@ -269,6 +284,7 @@ function manifestEntry(phase, ctx, values = {}) {
     artifacts: [],
     gateReceipts: [],
     engine: null,
+    engineInvoked: false,
     status: 'completed',
     durationMs: 0,
     ...values,
@@ -394,9 +410,8 @@ async function runGate(phase, ctx) {
           ...gitMetadataMount(ctx, 'ro'),
         ],
       });
-      await runCommand(commandExecution.command, commandExecution.args, {
+      await runPhaseCommand(commandExecution, {
         cwd: commandExecution.policy.mode === 'host' ? ctx.worktree : undefined,
-        env: commandExecution.env,
         timeoutMs: ctx.config.timeoutMs,
         activeProcessPath: ctx.activeProcessPath,
         onOutput: (text) => {
@@ -406,6 +421,7 @@ async function runGate(phase, ctx) {
       });
       gateReceipts.push({ command: display, exitCode: 0, durationMs: Math.round(performance.now() - commandStarted) });
     } catch (error) {
+      if (error.containerCleanupFailed) throw error;
       await tee(logFile, `\n${error.output ?? error.message}\n`);
       gateReceipts.push({
         command: display,
@@ -479,7 +495,7 @@ async function withRetries(phase, operation, { failed = /** @type {(value: any) 
       if (!failed(result)) return result;
       if (attempt === maxAttempts) return result;
     } catch (error) {
-      if (attempt === maxAttempts) throw error;
+      if (error.containerCleanupFailed || error.repositoryChanged || attempt === maxAttempts) throw error;
     }
     log(`  ${phase.name} attempt ${attempt}/${maxAttempts} failed; retrying`);
   }
@@ -488,7 +504,7 @@ async function withRetries(phase, operation, { failed = /** @type {(value: any) 
 
 async function runSetup(commands, ctx) {
   const logFile = ctx.state.logPath('setup');
-  const normalizedCommands = commands.map((entry, index) => normalizeCommandEntry(entry, { label: 'setup', index }));
+  const normalizedCommands = normalizeCommandList(commands, { label: 'setup' });
   for (const normalized of normalizedCommands) {
     const { display } = normalized;
     log(`  $ ${display}`);
@@ -578,6 +594,7 @@ async function runAgent(phase, ctx, variables) {
   const artifactOnly = !worktreeWrite;
   const sourceSnapshot = artifactOnly && !ctx.dryRun ? await createSourceSnapshot(ctx) : null;
   const agentRepo = sourceSnapshot?.path ?? ctx.worktree;
+  const refs = () => ctx.git.output(['for-each-ref', '--format=%(refname) %(objectname)']);
 
   try {
     const promptVariables = {
@@ -651,6 +668,10 @@ async function runAgent(phase, ctx, variables) {
     // writable. Every other artifact-only phase — pr-description included — gets
     // just its own run directory; it has no business touching the task file repo.
     const artifactOnlyDirs = phase.role === 'verdict' ? ctx.artifactDirs : [ctx.state.dir];
+    const hermeticArtifactDirs = artifactOnlyDirs.filter((path) => {
+      const fromWorktree = relative(ctx.worktree, path);
+      return path === ctx.state.dir || isAbsolute(fromWorktree) || fromWorktree.split(/[\\/]/)[0] === '..';
+    });
     const { command, args, input } = adapter.command({
       prompt,
       cwd: agentCwd,
@@ -668,7 +689,7 @@ async function runAgent(phase, ctx, variables) {
         { path: ctx.worktree, mode: worktreeWrite ? 'rw' : 'ro' },
         ...(worktreeWrite
           ? ctx.addDirs.filter((path) => path !== ctx.worktree).map((path) => ({ path, mode: 'rw' }))
-          : artifactOnlyDirs.map((path) => ({ path, mode: 'rw' }))),
+          : hermeticArtifactDirs.map((path) => ({ path, mode: 'rw' }))),
         ...(sourceSnapshot ? [{ path: sourceSnapshot.path, mode: 'ro' }] : []),
         ...(worktreeWrite ? [] : gitMetadataMount(ctx, 'ro')),
       ],
@@ -710,11 +731,12 @@ async function runAgent(phase, ctx, variables) {
       writeOutput(text);
       pendingLogWrites.push(tee(logFile, text));
     };
+    const refsBefore = artifactOnly ? await refs() : null;
+    const statusBefore = artifactOnly ? await ctx.git.status() : null;
     let commandError;
     try {
-      await runCommand(execution.command, execution.args, {
+      await runPhaseCommand(execution, {
         cwd: execution.policy.mode === 'host' ? agentCwd : undefined,
-        env: execution.env,
         timeoutMs: ctx.config.timeoutMs,
         activeProcessPath: ctx.activeProcessPath,
         // Built-in adapters carry prompts on stdin to dodge Windows command shims;
@@ -755,9 +777,19 @@ async function runAgent(phase, ctx, variables) {
       runnerCommit = { message, sha: await ctx.git.revParse() };
     }
 
+    const outputSha = await ctx.git.revParse();
+    const repositoryChange =
+      artifactOnly &&
+      (outputSha !== inputSha
+        ? `${phase.name} phase advanced HEAD from ${inputSha} to ${outputSha}`
+        : statusBefore !== (await ctx.git.status())
+          ? `${phase.name} phase changed files in the worktree`
+          : refsBefore !== (await refs())
+            ? `${phase.name} phase changed repository refs`
+            : null);
     const manifest = manifestEntry(phase, ctx, {
       inputSha,
-      outputSha: await ctx.git.revParse(),
+      outputSha,
       promptHash,
       promptInput: {
         template: phase.prompt,
@@ -769,6 +801,7 @@ async function runAgent(phase, ctx, variables) {
       },
       artifacts: [`${phase.name}.log`],
       engine: engineRecord(agent),
+      engineInvoked: true,
       ...(agentStatus ? { agentStatus } : {}),
       ...(agentSource ? { agentSource } : {}),
       startedAt,
@@ -792,6 +825,11 @@ async function runAgent(phase, ctx, variables) {
         ? { artifacts: [`${phase.name}.log`, 'pr.md'] }
         : {}),
     });
+    if (repositoryChange && commandError && !commandError.containerCleanupFailed) {
+      const error = new Error(repositoryChange, { cause: commandError });
+      await recordManifest(ctx, { ...manifest, status: 'stalled', failure: { reason: repositoryChange } });
+      throw Object.assign(error, { repositoryChanged: true });
+    }
     if (commandError) {
       await recordManifest(ctx, manifest);
       throw commandError;
@@ -800,6 +838,7 @@ async function runAgent(phase, ctx, variables) {
     return {
       agent,
       bytesEmitted,
+      repositoryChange,
       execution: execution.policy,
       manifest,
     };
@@ -875,12 +914,17 @@ export async function runLoop(options = {}) {
   }
   const slug = name;
   const configuredBranch = args.branch ?? `${config.branchPrefix}${slug}`;
-  const runsDir = join(repoRoot, config.runsDir);
+  const runsDir = resolve(repoRoot, config.runsDir);
   const state = await RunState.open(
     runsDir,
     slug,
     { task, taskFile: taskFile === '-' ? null : taskFile, name, branch: configuredBranch, repoRoot },
-    { readOnly: Boolean(args.dryRun), resume: Boolean(args.resume), lock: !args.dryRun },
+    {
+      readOnly: Boolean(args.dryRun),
+      resume: Boolean(args.resume),
+      lock: !args.dryRun,
+      runtimes: hermeticRuntimes(config),
+    },
   );
 
   let runStarted = false;
@@ -1020,14 +1064,17 @@ export async function runLoop(options = {}) {
     }
 
     const savedWorktree = args.resume ? await resumedWorktree(rootGit, repoRoot, branch, state.data.worktree) : null;
-    const { worktree, created, worktreeCreated } = savedWorktree
-      ? { worktree: savedWorktree, created: false, worktreeCreated: false }
+    const { worktree, created, worktreeCreated, willCreate } = savedWorktree
+      ? { worktree: savedWorktree, created: false, worktreeCreated: false, willCreate: false }
       : args.dryRun
         ? { ...(await planWorktree(rootGit, config, slug, branch, repoRoot)), created: false, worktreeCreated: false }
-        : await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch);
+        : { ...(await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch)), willCreate: false };
     const worktreeGit = new GitFacade(worktree);
     const gitCommonDir = args.dryRun ? null : resolve(worktree, await worktreeGit.commonDir());
-    await state.record({ worktree, branch, baseBranch });
+    const ownsWorktree = !savedWorktree
+      ? worktreeCreated
+      : resolve(savedWorktree) === resolve(state.data.worktree) && state.data.worktreeCreated === true;
+    await state.record({ worktree, branch, baseBranch, worktreeCreated: ownsWorktree });
     await state.saveManifest({
       runId: state.data.runId,
       name: state.data.name,
@@ -1037,6 +1084,7 @@ export async function runLoop(options = {}) {
       baseBranch,
       repoRoot,
       worktree,
+      worktreeCreated: ownsWorktree,
       snapshot: 'snapshot.json',
     });
     if (args.baseBranch && !created) {
@@ -1089,9 +1137,9 @@ export async function runLoop(options = {}) {
       setRenderer(activeRenderer);
     }
 
-    if (worktreeCreated && !args.dryRun && config.setup.length) {
-      log(`setup     : ${config.setup.join(' && ')}`);
-      await runSetup(config.setup, ctx);
+    if ((worktreeCreated || willCreate) && config.setup.length) {
+      log(`setup     : ${formatCommands(config.setup, 'setup')}`);
+      if (!args.dryRun) await runSetup(config.setup, ctx);
     }
 
     const variables = {

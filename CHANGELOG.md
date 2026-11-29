@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-11-29
+
+### Fixed
+
+- Remove hermetic containers after timeouts, cancellation, and interrupted runs
+- The runtime launcher keeps its host environment
+- Containers keep the image's default `PATH`
+- Keep manual worktrees and checkouts still used by retained runs when cleaning up
+- Clear stale judge decisions and unresolved findings on review reruns
+- Record failed verdict parsing as an engine attempt
+- Keep usage budgets enforceable across resume
+- Verify that published GitHub and GitLab requests are open
+- Reusing a branch after its request closed creates a new request
+- Check repository refs after artifact-only agents
+- Remove the snapshot's origin remote
+- Validate round limits, timeouts, and worktree settings
+- Show structured setup and gate commands in dry-run output
+- Report the same lock-aware statuses from the CLI and API
+- Doctor checks the selected publish backend when the pipeline publishes
+- Keep generated eval files out of fixture commits
+
 ## [0.13.2] - 2026-11-29
 
 ### Added

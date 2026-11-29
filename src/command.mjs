@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { win32 as windowsPath } from 'node:path';
 
 export function signalProcessGroup(pid, signal, options = {}) {
@@ -233,6 +233,7 @@ export async function runCommand(command, args = [], options = {}) {
     onOutput,
     input,
     activeProcessPath,
+    container,
     platform = process.platform,
     spawnImpl = spawn,
     resolveExecutable = resolveWindowsExecutable,
@@ -240,20 +241,33 @@ export async function runCommand(command, args = [], options = {}) {
   return new Promise((resolve, reject) => {
     const spawnSpec =
       platform === 'win32' ? windowsSpawnSpec(command, args, env, resolveExecutable) : { command, args };
+    const recordProcess = (pid) => {
+      if (!activeProcessPath) return;
+      const temporary = `${activeProcessPath}.tmp`;
+      writeFileSync(
+        temporary,
+        `${JSON.stringify({
+          pid,
+          ...(platform !== 'win32' ? { processGroupId: pid } : {}),
+          ...(container ? { container } : {}),
+        })}\n`,
+      );
+      renameSync(temporary, activeProcessPath);
+    };
+    if (container) recordProcess(undefined);
     const child = spawnImpl(spawnSpec.command, spawnSpec.args, {
       cwd,
       env,
       detached: platform !== 'win32',
       ...(platform === 'win32' ? { windowsVerbatimArguments: false } : {}),
     });
-    if (activeProcessPath) {
-      writeFileSync(
-        activeProcessPath,
-        `${JSON.stringify({
-          pid: child.pid,
-          ...(platform !== 'win32' ? { processGroupId: child.pid } : {}),
-        })}\n`,
-      );
+    try {
+      recordProcess(child.pid);
+    } catch (error) {
+      child.on('error', () => {});
+      if (!signalProcessGroup(child.pid, 'SIGKILL', { platform, spawnImpl })) child.kill('SIGKILL');
+      reject(error);
+      return;
     }
     let stdout = '';
     let stderr = '';
@@ -299,7 +313,7 @@ export async function runCommand(command, args = [], options = {}) {
 
     const decorate = (error) => {
       if (timer) clearTimeout(timer);
-      clearActiveProcess(activeProcessPath);
+      if (!container) clearActiveProcess(activeProcessPath);
       error.command = [command, ...args].join(' ');
       error.stdout = stdout;
       error.stderr = stderr;
@@ -311,7 +325,7 @@ export async function runCommand(command, args = [], options = {}) {
     child.on('error', (error) => reject(decorate(error)));
     child.on('close', (code, signal) => {
       if (timer) clearTimeout(timer);
-      clearActiveProcess(activeProcessPath);
+      if (!container) clearActiveProcess(activeProcessPath);
       if (timedOut) {
         return reject(timeoutError());
       }
@@ -322,6 +336,10 @@ export async function runCommand(command, args = [], options = {}) {
       return reject(error);
     });
 
+    child.stdin.on('error', (error) => {
+      if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return;
+      reject(decorate(error));
+    });
     if (input !== undefined) child.stdin.end(input);
     else child.stdin.end();
   });

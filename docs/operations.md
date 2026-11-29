@@ -94,7 +94,7 @@ aloop cancel my-spec
 aloop cancel my-spec --json
 ```
 
-`cancel` works only on an active run. It stops the recorded command, and its process group where the platform supports one. Then it stops the runner, records `status: "cancelled"` and `cancelReason: "cancelled by operator"`, and releases the run lock. If termination doesn't finish, the command fails and keeps the lock, so a process that's still running can't be mistaken for a cancelled one. The run directory, manifest, logs, and worktree are kept for inspection.
+`cancel` works only on an active run. It stops the runner and its recorded command, including its process group where supported. For hermetic phases it also removes the named container and verifies that the runtime reports it gone. It then records `status: "cancelled"` and `cancelReason: "cancelled by operator"` and releases the run lock. If termination doesn't finish, the command fails and keeps the lock, so a process that's still running can't be mistaken for a cancelled one. The run directory, manifest, logs, and worktree are kept for inspection.
 
 ## Cleaning completed runs
 
@@ -108,7 +108,7 @@ aloop clean --yes --branches
 
 `clean` considers only runs with derived status `completed` whose `updatedAt` (or `startedAt` if that's missing) is at least the given number of days old. The default is 30 days.
 
-Without `--yes`, it previews the candidates and changes nothing. `--dry-run` asks for the same preview explicitly. With `--yes`, Git removes registered external worktrees before aloop removes their run directories. If a worktree is already gone, aloop prunes stale Git metadata and removes the run directory. An existing unregistered directory is left in place.
+Without `--yes`, it previews the candidates and changes nothing. `--dry-run` asks for the same preview explicitly. With `--yes`, Git removes registered external worktrees that aloop created before aloop removes their run directories. Manually created checkouts and legacy checkouts with unknown ownership are preserved, including with `--force`. If another retained run uses an aloop-owned checkout, the checkout and its owner's run record are kept. If a worktree is already gone, aloop prunes stale Git metadata and removes the run directory. An existing unregistered directory is left in place.
 
 Worktrees with uncommitted changes, including untracked files, and their run directories are kept by default. Commit or stash changes before retrying, or pass `--force` to discard them. Cleanup lists successful removals and failures separately. The exit code is 1 if any candidate fails, including with `--json`.
 
@@ -128,9 +128,9 @@ aloop doctor --config ./loop.config.mjs --json
 - the configuration is valid;
 - Git and Git worktree support are available;
 - the executable exists for every agent engine your phases use;
-- the GitHub CLI is signed in (`gh auth status`).
+- the configured backend passes its precheck, when the pipeline includes a publish phase.
 
-It reports every check, so a missing engine or CLI shows up before a run reaches the affected phase. It exits with a failure if any check fails. It doesn't yet pick a backend-specific CLI. For GitLab publishing, check `glab auth status` yourself. The publish phase also does its own host-aware GitLab authentication check before pushing.
+It reports every check, so a missing engine or CLI shows up before a run reaches the affected phase. It exits with a failure if any check fails. GitHub checks `gh` authentication. GitLab checks `glab` authentication for the configured remote's host. Doctor reports a skip for pipelines without a publish phase and a warning for custom backends without a precheck.
 
 ## Checking static contracts
 

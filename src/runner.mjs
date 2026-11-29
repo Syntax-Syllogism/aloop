@@ -5,6 +5,7 @@
 
 import { stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { formatCommands } from './config.mjs';
 import { describeJudgeEntry, judgeBlockers, readResponse } from './judge.mjs';
 import { codePhasePostcondition, hasPostcondition, phaseIsSkippable, publishingAttestation } from './policy.mjs';
 import { banner, confirm, log } from './reporter.mjs';
@@ -129,7 +130,7 @@ function phaseAndRepairNames(phase) {
   return [phase.name, ...(phase.repair ?? []).flatMap(phaseAndRepairNames)];
 }
 
-async function invalidateFollowingPhaseState(state, phases, phaseName) {
+async function invalidateFollowingPhaseState(state, phases, phaseName, variables) {
   const phaseIndex = phases.findIndex((phase) => phase.name === phaseName);
   if (phaseIndex < 0) return;
   const invalidatedNames = new Set(phases.slice(phaseIndex).flatMap(phaseAndRepairNames));
@@ -150,7 +151,24 @@ async function invalidateFollowingPhaseState(state, phases, phaseName) {
   const phaseBaselines = Object.fromEntries(
     Object.entries(state.data.phaseBaselines ?? {}).filter(([name]) => !invalidatedNames.has(name)),
   );
-  await state.record({ completed, phases: phaseState, pendingRepairs, rounds, reviewedShas, phaseBaselines });
+  const judgements = Object.fromEntries(
+    Object.entries(state.data.judgements ?? {}).filter(([name]) => !invalidatedNames.has(name)),
+  );
+  const overridePhase = state.manifest.entries.findLast((entry) => entry.role === 'review-override')?.phase;
+  const clearsFindings = overridePhase
+    ? invalidatedNames.has(overridePhase)
+    : phases.slice(phaseIndex).some((phase) => phase.verdict);
+  await state.record({
+    completed,
+    phases: phaseState,
+    pendingRepairs,
+    rounds,
+    reviewedShas,
+    phaseBaselines,
+    judgements,
+    ...(clearsFindings ? { unresolvedFindings: [] } : {}),
+  });
+  if (clearsFindings) variables.UNRESOLVED_FINDINGS = formatFindings([]);
 }
 
 async function runRepairs(phase, ctx, baseVariables, pending, operations, { retainCheckpoint = false } = {}) {
@@ -175,7 +193,7 @@ async function runRepairs(phase, ctx, baseVariables, pending, operations, { reta
     banner(`${repair.name} (round ${pending.round}${ctx.resume ? ' resume' : ''})`);
     if (repair.kind === 'gate') {
       if (ctx.dryRun) {
-        log(`  would run: ${(repair.commands ?? ctx.config.gate).join(' && ')}`);
+        log(`  would run: ${formatCommands(repair.commands ?? ctx.config.gate, repair.name)}`);
         gateOk = true;
       } else {
         const startedAt = new Date().toISOString();
@@ -250,11 +268,13 @@ async function runRepairs(phase, ctx, baseVariables, pending, operations, { reta
           GATE_STATUS: gateOk ? 'passing' : `FAILING\n${gateFailure}`,
         }),
       );
-      const stalledReason = await codePhasePostcondition(repair, ctx, {
-        hasFindings: pending.verdict?.blocking?.length > 0,
-        headBefore,
-        round: pending.round,
-      });
+      const stalledReason =
+        result.repositoryChange ||
+        (await codePhasePostcondition(repair, ctx, {
+          hasFindings: pending.verdict?.blocking?.length > 0,
+          headBefore,
+          round: pending.round,
+        }));
       if (!ctx.dryRun) {
         const responsePath = join(ctx.state.dir, `response-round-${pending.round}.md`);
         const artifacts = [
@@ -533,7 +553,19 @@ async function runVerdictLoop(phase, ctx, baseVariables, operations) {
           GATE_STATUS: gateOk ? 'passing' : `FAILING\n${gateFailure}`,
         });
         if (ctx.dryRun) return { verdict: { verdict: APPROVED, blocking: [] }, agentResult };
-        return { verdict: await readVerdict(verdictPath), agentResult };
+        if (agentResult.repositoryChange) return { verdict: null, agentResult };
+        try {
+          return { verdict: await readVerdict(verdictPath), agentResult };
+        } catch (error) {
+          await recordManifest(ctx, {
+            ...agentResult.manifest,
+            round,
+            ...(reviewers.length > 1 ? { reviewGroup: phase.name } : {}),
+            status: 'stalled',
+            failure: { reason: error.message },
+          });
+          throw error;
+        }
       });
       if (ctx.dryRun) continue;
       const { verdict: roleVerdict, agentResult } = attempt;
@@ -544,14 +576,15 @@ async function runVerdictLoop(phase, ctx, baseVariables, operations) {
       if (
         reviewInputSha !== reviewedSha ||
         expectedSha !== reviewInputSha ||
-        reviewStatusBefore !== reviewStatusAfter
+        reviewStatusBefore !== reviewStatusAfter ||
+        agentResult.repositoryChange
       ) {
         const reason =
           reviewInputSha !== reviewedSha
             ? `review phase advanced HEAD from ${reviewInputSha} to ${reviewedSha}; review changes must be gated and reviewed in a later round`
             : expectedSha !== reviewInputSha
               ? `HEAD changed from ${expectedSha} to ${reviewInputSha} before review phase ${reviewer.name}`
-              : 'review phase changed files in the worktree; review must leave the worktree unchanged';
+              : `${agentResult.repositoryChange || 'review phase changed files in the worktree'}; review must leave the worktree unchanged`;
         if (reviewInputSha !== reviewedSha) await invalidateGateCompletion(ctx.state, reviewInputSha);
         await recordManifest(ctx, { ...agentResult.manifest, status: 'stalled', failure: { reason } });
         return {
@@ -830,7 +863,7 @@ export async function runPhases({
       }
     }
     if (forcedFromPhase) {
-      await invalidateFollowingPhaseState(state, config.resolvedPhases, phase.name);
+      await invalidateFollowingPhaseState(state, config.resolvedPhases, phase.name, variables);
     }
     await state.enterPhase(phase.name);
     if (!phase.verdict) banner(phase.name);
@@ -902,7 +935,7 @@ export async function runPhases({
     }
     if (phase.kind === 'gate') {
       if (ctx.dryRun) {
-        log(`  would run: ${(phase.commands ?? config.gate).join(' && ')}`);
+        log(`  would run: ${formatCommands(phase.commands ?? config.gate, phase.name)}`);
         continue;
       }
       if (phase.repair?.length) {
@@ -971,6 +1004,9 @@ export async function runPhases({
         });
         await state.record({ unresolvedFindings: result.unresolved });
         variables.UNRESOLVED_FINDINGS = formatFindings(result.unresolved);
+      } else if (result.verdict === APPROVED && !ctx.dryRun && state.data.unresolvedFindings?.length) {
+        await state.record({ unresolvedFindings: [] });
+        variables.UNRESOLVED_FINDINGS = formatFindings([]);
       }
       if (isFinalPhase) {
         const budget = budgetStatus(ctx);
@@ -1003,7 +1039,7 @@ export async function runPhases({
       }
     }
     const result = await withRetries(phase, () => runAgent(phase, ctx, variables));
-    const stalledReason = await codePhasePostcondition(phase, ctx, { headBefore });
+    const stalledReason = result.repositoryChange || (await codePhasePostcondition(phase, ctx, { headBefore }));
     if (stalledReason) {
       log(`  ${stalledReason}`);
       await recordManifest(ctx, { ...result.manifest, status: 'stalled' });

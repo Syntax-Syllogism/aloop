@@ -43,6 +43,7 @@ test('GitLab backend maps native MR fields and supports the legacy draft field',
         calls.push(['view', context]);
         return {
           iid: 8,
+          state: 'opened',
           web_url: 'https://gitlab.example.com/group/sub/project/-/merge_requests/8',
           target_branch: 'master',
           sha,
@@ -59,6 +60,7 @@ test('GitLab backend maps native MR fields and supports the legacy draft field',
     url: 'https://gitlab.example.com/group/sub/project/-/merge_requests/8',
     baseRefName: 'master',
     headRefOid: sha,
+    state: 'OPEN',
     isDraft: true,
     number: 8,
   });
@@ -168,6 +170,7 @@ test('GitLab publish creates and then updates a verified draft MR', async () => 
   const runDir = await mkdtemp(join(tmpdir(), 'loop-gitlab-publish-'));
   const bodyPath = join(runDir, 'pr.md');
   await writeFile(bodyPath, 'Title: Ship it\n\nThe GitLab body.\n');
+  /** @type {import('../src/backends/gitlab.mjs').GitLabMr | null} */
   let mergeRequest = null;
   const calls = [];
   const git = {
@@ -194,6 +197,7 @@ test('GitLab publish creates and then updates a verified draft MR', async () => 
       calls.push(['create', options]);
       mergeRequest = {
         iid: 11,
+        state: 'opened',
         web_url: 'https://gitlab.com/group/project/-/merge_requests/11',
         target_branch: options.targetBranch,
         sha,
@@ -225,6 +229,22 @@ test('GitLab publish creates and then updates a verified draft MR', async () => 
   assert.equal(updated.pullRequest.isDraft, false);
   assert.equal(calls.find(([name]) => name === 'update')[1].title, 'Ship it');
   assert.equal(calls.find(([name]) => name === 'update')[1].draft, false);
+
+  for (const state of ['closed', 'merged']) {
+    mergeRequest = {
+      iid: 7,
+      web_url: 'https://gitlab.com/group/project/-/merge_requests/7',
+      target_branch: 'master',
+      sha,
+      state,
+    };
+    calls.length = 0;
+    const reused = await publish({ ...options, backend: gitlabBackend({ cwd: runDir, git, transport }) });
+    assert.equal(reused.created, true);
+    assert.equal(reused.pullRequest.state, 'OPEN');
+    assert.ok(calls.some((call) => call[0] === 'create'));
+    assert.ok(!calls.some((call) => call[0] === 'update'));
+  }
 });
 
 test('GitLab publish resolves the bundled backend through a fake glab CLI', async () => {
@@ -245,11 +265,11 @@ if [ "$1" = mr ] && [ "$2" = view ]; then
   exit 1
 fi
 if [ "$1" = mr ] && [ "$2" = create ]; then
-  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":true}' > "$FAKE_GLAB_STATE"
+  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":true,"state":"opened"}' > "$FAKE_GLAB_STATE"
   exit 0
 fi
 if [ "$1" = mr ] && [ "$2" = update ]; then
-  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":false}' > "$FAKE_GLAB_STATE"
+  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":false,"state":"opened"}' > "$FAKE_GLAB_STATE"
   exit 0
 fi
 exit 1
@@ -290,6 +310,7 @@ exit 1
     url: 'https://gitlab.com/group/project/-/merge_requests/17',
     baseRefName: 'master',
     headRefOid: sha,
+    state: 'OPEN',
     isDraft: true,
     number: 17,
   });
@@ -300,6 +321,7 @@ exit 1
     url: 'https://gitlab.com/group/project/-/merge_requests/17',
     baseRefName: 'master',
     headRefOid: sha,
+    state: 'OPEN',
     isDraft: false,
     number: 17,
   });
@@ -369,6 +391,7 @@ test('GitLab backend surfaces auth failures and publish rejects a mismatched hea
           async getMergeRequest() {
             return {
               iid: 1,
+              state: 'opened',
               web_url: 'https://gitlab.com/mr/1',
               target_branch: 'master',
               sha: 'b'.repeat(40),

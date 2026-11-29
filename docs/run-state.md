@@ -19,6 +19,8 @@ Every real run saves durable artefacts in `.loop/runs/<slug>/` in the source rep
 - the chosen prompt preset and the directory its paths were resolved from;
 - anything else needed to resume the same run.
 
+When a phase is invalidated (for example by `--resume --from <phase>`), the cached judgements for that phase and every later one are dropped. Unresolved findings are cleared when the invalidated range includes the verdict phase that recorded them. A later approval also clears any saved unresolved findings. A rerun therefore gets a fresh judge decision and review instead of reusing an override recorded for an older tree.
+
 A saved preset is reused on `--resume`, and a conflicting `--preset` is rejected. See the [loop guide](loop.md#configuration) for selection and precedence.
 
 `currentPhase` and `phaseStartedAt` record the phase or sub-phase most recently entered and its UTC start time. The runner updates them before each top-level phase, review agent, repair agent, or gate attempt starts. They stay in state after completion, a stall, or a crash, so the last active phase remains visible. Older runs without these fields fall back to the last non-skipped manifest entry. That entry is the last phase completed or stalled, which may not be the one running now, and its `phaseStartedAt` is `null`.
@@ -31,7 +33,7 @@ Judge decisions, including skipped ones, are manifest entries with role `judge`.
 
 **`snapshot.json`** is the immutable record of how the run started. It stores the base revision, resolved configuration, gate definitions, environment, and engine versions. Its `promptHashes` field points to `manifest.json` with the selector `phases[*].promptHash`. That ties the snapshot to the hash of every prompt actually rendered, including repairs and later review rounds. New agent entries also keep the prompt template body, interpolation variables, and any operator note next to their hash. This lets `aloop replay` re-render and verify a recorded prompt without calling an engine. Older entries stay inspectable, but their prompts are unverifiable.
 
-**`active-command.json`** exists while setup, a gate, or an agent command is running. It holds the child PID and, where process groups exist, the process-group ID. It's removed when the command exits or fails. `aloop cancel` uses it to terminate the command tree. Resume protection uses it to detect a command that's still alive even if the runner's lock owner has already stopped.
+**`active-command.json`** exists while setup, a gate, or an agent command is running. It holds the child PID and, where process groups exist, the process-group ID. For a hermetic command it also records the `container` runtime and name. It's removed when the command exits or fails. `aloop cancel` uses it to terminate the command tree. For a hermetic command, cancel removes the container first (after checking that the configured runtime matches) and only then clears the record. Resume protection uses it to detect a command that's still alive even if the runner's lock owner has already stopped.
 
 ### Writes and versions
 
@@ -88,4 +90,4 @@ A saved `status: "running"` with no live runner or active command is derived as 
 
 To stop an active run, use `aloop cancel <name>`. It waits for the recorded command and runner to stop, then records `status: "cancelled"` and releases the lock. The run directory and worktree stay for inspection.
 
-To clear out finished runs, preview and remove them with `aloop clean`. It also removes the registered external worktree of each selected completed run. A dirty worktree and its run directory are kept unless `--force` is given. It never selects active, interrupted, stalled, cancelled, or unknown runs.
+To clear out finished runs, preview and remove them with `aloop clean`. It can also remove a registered external worktree that aloop created for the run. A reused checkout or one with unknown ownership is kept. If another retained run references an aloop-owned checkout, cleanup keeps the checkout and its owning run record. A dirty worktree and its run directory are kept unless `--force` is given. It never selects active, interrupted, stalled, cancelled, or unknown runs.

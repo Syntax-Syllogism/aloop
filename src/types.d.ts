@@ -218,6 +218,7 @@ export interface Usage {
 }
 
 export interface ManifestEntry {
+  engineInvoked?: boolean;
   agentStatus?: 'native' | 'confirmed' | 'unconfirmed' | 'inline' | 'unresolved' | 'unsupported';
   agentSource?: { path: string; hash: string };
   phase: string;
@@ -252,6 +253,7 @@ export interface RunData {
   phaseBaselines?: Record<string, string>;
   currentPhase?: string | null;
   phaseStartedAt?: string | null;
+  worktreeCreated?: boolean;
   phases?: Record<string, Record<string, any>>;
   pendingRepairs?: Record<string, any>;
   [key: string]: any;

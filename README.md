@@ -114,7 +114,7 @@ export default { publish: { backend: gitlabBackend({ transport: myMcpTransport }
 
 To run a phase with another CLI, register an adapter under `adapters`. Its `command({ prompt, cwd, addDirs, permissions, artifactOnly, agent })` function returns `{ command, args }`.
 
-For a read-only phase, `cwd` is a disposable read-only snapshot of the saved worktree, and `addDirs` holds only the writable artifact folders. The runner sets the permission level. Your adapter has to turn `permissions` into the right read-only or write-capable flags for its CLI. It can also provide `efforts` validation and `createRenderer()` for streaming output. aloop doesn't verify a custom adapter's vendor-specific flags. Read the [phase permission contract](docs/loop.md#phase-permissions) before you enable unattended runs.
+For a read-only phase, `cwd` starts in a disposable source snapshot without an origin remote, and `addDirs` identifies the artifact directories. The host process has the filesystem access granted by its engine and OS. Enable hermetic mode for read-only source mounts. The runner sets the permission level. Your adapter has to turn `permissions` into the right read-only or write-capable flags for its CLI. It can also provide `efforts` validation and `createRenderer()` for streaming output. aloop doesn't verify a custom adapter's vendor-specific flags. Read the [phase permission contract](docs/loop.md#phase-permissions) before you enable unattended runs.
 
 ## Prompt overrides and the work-item preset
 

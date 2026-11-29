@@ -63,7 +63,7 @@ Each config is one point in the matrix:
 
 ## What each cell reports
 
-`runEvalCell` runs one task under one config in a fresh temporary git repository. It runs `git init`, commits `files`, adds the generated config and task file, then calls `runLoop` with `--yes`. It returns:
+`runEvalCell` runs one task under one config in a fresh temporary git repository. It runs `git init`, commits `files`, writes the generated config into the repository, writes the task file to a separate temporary directory outside it, then calls `runLoop` with `--yes`. It returns:
 
 - `completed`: whether the run finished without stalling.
 - `escapedDefect`: `null` if the task has no `heldOutCheck` or the run didn't complete. Otherwise `true` if the held-out check fails against the approved worktree even though the run completed, and `false` if it passes.
@@ -71,7 +71,7 @@ Each config is one point in the matrix:
 - `approvedSha`, `runDir`, `snapshotPath`: where to find the run's worktree HEAD and saved artifacts.
 - `error`: the error message, if the run itself threw.
 
-A repo's `.loop/` run-state directory would show up as untracked changes and trip the clean-tree check in implement and review. The harness adds a `.gitignore` entry for it, unless the task's own `files` already provide a `.gitignore`.
+A repo's `.loop/` run-state directory and the generated config would show up as untracked changes and trip the clean-tree check in implement and review. The harness appends both to the fixture's `.git/info/exclude`, so they stay out of commits and out of the task's own `.gitignore`. A task that supplies its own `loop.config.mjs` in `files` keeps that file, and the generated config is written under a unique hidden name instead.
 
 `runEval({ corpus, matrix })` runs every task against every config and returns the flat list of cells. `summarizeEval(results)` aggregates per config:
 

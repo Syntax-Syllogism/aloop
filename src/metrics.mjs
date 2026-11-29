@@ -24,7 +24,17 @@ function isJudgeBookkeeping(entry) {
 }
 
 function isUsageApplicable(entry) {
-  return !entry.budgetStall && entry.kind !== 'gate' && entry.role !== 'gate' && !isJudgeBookkeeping(entry);
+  if (typeof entry.engineInvoked === 'boolean') return entry.engineInvoked;
+  // Older runner manifests used a null engine for control records.
+  return (
+    entry.engine !== null &&
+    !entry.budgetStall &&
+    !entry.aggregate &&
+    entry.status !== 'skipped' &&
+    !['gate', 'publish'].includes(entry.kind) &&
+    !['gate', 'publish', 'review-routing'].includes(entry.role) &&
+    !isJudgeBookkeeping(entry)
+  );
 }
 
 function usageCoverage(entries) {
@@ -60,8 +70,8 @@ function phaseSummary(name, entries) {
     skipped: entries.filter((entry) => entry.status === 'skipped').length,
     stallRate: attempts.length ? stalled / attempts.length : 0,
     durationMs: attempts.reduce((total, entry) => total + (finiteNumber(entry.durationMs) ?? 0), 0),
-    tokens: sumKnown(attempts, 'tokens'),
-    cost: sumKnown(attempts, 'cost'),
+    tokens: sumKnown(attempts.filter(isUsageApplicable), 'tokens'),
+    cost: sumKnown(attempts.filter(isUsageApplicable), 'cost'),
   };
 }
 

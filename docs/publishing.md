@@ -19,7 +19,7 @@ Summarizes the implementation, validation, review outcome, and deliberate
 out-of-scope work.
 ```
 
-The description phase must not commit, push, or call a pull-request service. Its postconditions, a clean tree and an unchanged `HEAD`, keep the handoff deterministic.
+The description phase must not commit, push, or call a pull-request service. Aloop checks the worktree status, HEAD, and repository refs around the description phase.
 
 ## Publish safeguards
 
@@ -102,6 +102,8 @@ To use another service, set `publish.backend` to an object with all four require
 ```
 
 `view` returns the existing PR, or `null` if there isn't one. After `create` or `update`, the final `view` result must contain `url`, an integer `number`, `baseRefName`, `headRefOid`, and a boolean `isDraft`. They must match the configured base, the approved SHA, and the draft setting. `bodyFilePath` points to a temporary body-only file in the run directory, which the driver removes afterward. A backend can use either `body` or that path.
+
+The `view` result includes `state` alongside `url`, `number`, `baseRefName`, `headRefOid`, and `isDraft`. The driver updates an existing request only when its state is `OPEN`. A closed or merged request on a reused branch leads to a new request, and the driver verifies that the resulting request is open. The bundled GitLab backend maps `opened` to `OPEN`.
 
 The optional `mergedRequests` operation returns the merged requests whose head is `branch` and whose target is `base`, as an array of `{ state, baseRefName, headRefOid }`. `state` must be `'MERGED'`, and `headRefOid` must be a full commit SHA. `aloop clean --branches` uses these to confirm squash merges. A backend without this operation keeps those branches and prints a warning. The publish phase doesn't need it.
 

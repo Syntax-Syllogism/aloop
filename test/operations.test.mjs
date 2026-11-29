@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ import {
   getRunStatus,
   inspectRun,
   listRuns,
+  listRunStatuses,
   replayRun,
   watchRuns,
 } from '../src/operations.mjs';
@@ -50,7 +51,7 @@ async function git(cwd, ...args) {
 }
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'loop-operations-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'loop-operations-')));
   await git(root, 'init', '--initial-branch=master');
   await git(root, 'config', 'user.email', 'loop@example.com');
   await git(root, 'config', 'user.name', 'Loop Test');
@@ -64,11 +65,13 @@ async function fixture() {
   return root;
 }
 
-async function completedRun(root, name, { worktree = root, branch = `feat/${name}` } = {}) {
+/** @param {string} root @param {string} name @param {{worktree?: string, branch?: string, worktreeCreated?: boolean}} [options] */
+async function completedRun(root, name, { worktree = root, branch = `feat/${name}`, worktreeCreated } = {}) {
   const state = await RunState.open(join(root, '.loop/runs'), name, {
     name,
     branch,
     worktree,
+    worktreeCreated,
   });
   state.manifest.append({
     phase: 'gate',
@@ -344,10 +347,10 @@ test('lock recovery refuses a dead runner with an active command', async () => {
   await mkdir(join(state.dir, 'lock'), { recursive: true });
   const owner = { pid: 99999999, token: 'cafe', runId: state.data.runId };
   await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
-  const command = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const command = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
   await writeFile(
     join(state.dir, 'active-command.json'),
-    `${JSON.stringify({ pid: 99999999, processGroupId: command.pid })}\n`,
+    `${JSON.stringify({ pid: command.pid, processGroupId: process.platform === 'win32' ? undefined : command.pid })}\n`,
   );
 
   try {
@@ -356,7 +359,7 @@ test('lock recovery refuses a dead runner with an active command', async () => {
       /active command/,
     );
   } finally {
-    process.kill(-command.pid, 'SIGKILL');
+    command.kill('SIGKILL');
   }
 });
 
@@ -372,16 +375,66 @@ test('cancel marks a run and releases its active lock', async () => {
   assert.equal(result.lock.active, false);
 });
 
-test('cancel records cancellation after a runner finishes its final state write', async () => {
-  const root = await fixture();
-  const state = await RunState.open(join(root, '.loop/runs'), 'racing', { name: 'racing' }, { lock: false });
-  await state.record({ status: 'running' });
-  const runner = spawn(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `
+test('cancel leaves a live hermetic run intact when config or runtime validation fails', async (t) => {
+  for (const { name, config, error } of [
+    { name: 'invalid-config', config: { timeoutMs: -1 }, error: /`timeoutMs` must be an integer/ },
+    { name: 'unconfigured-runtime', config: { hermetic: { runtime: 'docker' } }, error: /runtime is not configured/ },
+  ]) {
+    await t.test(name, async (t) => {
+      const root = await fixture();
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const state = await RunState.open(join(root, '.loop', 'runs'), name, { name }, { lock: false });
+      await state.record({ status: 'running' });
+      const loopConfig = { phases: ['gate'], gate: ['true'], ...config };
+      await writeFile(join(root, 'loop.config.mjs'), `export default ${JSON.stringify(loopConfig)};`);
+      const startProcess = () => {
+        const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+        t.after(async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          const exited = new Promise((resolve) => child.once('exit', resolve));
+          child.kill('SIGKILL');
+          await exited;
+        });
+        return child.pid;
+      };
+      const runnerPid = startProcess();
+      const commandPid = startProcess();
+      const owner = { pid: runnerPid, token: 'cafe', runId: state.data.runId };
+      const lockDir = join(state.dir, 'lock');
+      await mkdir(lockDir);
+      const ownerPath = join(lockDir, `owner-${runnerPid}-${owner.token}`);
+      await writeFile(ownerPath, JSON.stringify(owner));
+      const activeProcessPath = join(state.dir, 'active-command.json');
+      const activeProcess = {
+        pid: commandPid,
+        container: { runtime: 'fixture-runtime', name: 'aloop-00000000-0000-4000-8000-000000000000' },
+      };
+      await writeFile(activeProcessPath, JSON.stringify(activeProcess));
+
+      await assert.rejects(cancelRun(name, { cwd: root }), error);
+
+      assert.equal(processIsAlive(runnerPid), true, 'runner remains alive');
+      assert.equal(processIsAlive(commandPid), true, 'active command remains alive');
+      assert.equal(JSON.parse(await readFile(state.path, 'utf8')).status, 'running');
+      assert.deepEqual(JSON.parse(await readFile(ownerPath, 'utf8')), owner);
+      assert.deepEqual(JSON.parse(await readFile(activeProcessPath, 'utf8')), activeProcess);
+    });
+  }
+});
+
+test(
+  'cancel records cancellation after a runner finishes its final state write',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = await fixture();
+    const state = await RunState.open(join(root, '.loop/runs'), 'racing', { name: 'racing' }, { lock: false });
+    await state.record({ status: 'running' });
+    const runner = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
     import { readFileSync, writeFileSync } from 'node:fs';
     process.on('SIGTERM', () => setTimeout(() => {
       const data = JSON.parse(readFileSync(process.env.STATE_PATH, 'utf8'));
@@ -393,34 +446,38 @@ test('cancel records cancellation after a runner finishes its final state write'
     }, 100));
     setInterval(() => {}, 1000);
   `,
-    ],
-    { env: { ...process.env, STATE_PATH: state.path }, stdio: 'ignore' },
-  );
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
-  await mkdir(join(state.dir, 'lock'), { recursive: true });
-  await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
+      ],
+      { env: { ...process.env, STATE_PATH: state.path }, stdio: 'ignore' },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
+    await mkdir(join(state.dir, 'lock'), { recursive: true });
+    await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
 
-  try {
-    await cancelRun('racing', { cwd: root });
-    const saved = JSON.parse(await readFile(state.path, 'utf8'));
-    assert.equal(saved.status, 'cancelled');
-    assert.equal(saved.cancelReason, 'cancelled by operator');
-  } finally {
-    if (processIsAlive(runner.pid)) runner.kill('SIGKILL');
-  }
-});
+    try {
+      await cancelRun('racing', { cwd: root });
+      const saved = JSON.parse(await readFile(state.path, 'utf8'));
+      assert.equal(saved.status, 'cancelled');
+      assert.equal(saved.cancelReason, 'cancelled by operator');
+    } finally {
+      if (processIsAlive(runner.pid)) runner.kill('SIGKILL');
+    }
+  },
+);
 
-test('cancel stops a command recorded while the runner is shutting down', async () => {
-  const root = await fixture();
-  const state = await RunState.open(join(root, '.loop/runs'), 'handoff', { name: 'handoff' }, { lock: false });
-  await state.record({ status: 'running' });
-  const runner = spawn(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `
+test(
+  'cancel stops a command recorded while the runner is shutting down',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = await fixture();
+    const state = await RunState.open(join(root, '.loop/runs'), 'handoff', { name: 'handoff' }, { lock: false });
+    await state.record({ status: 'running' });
+    const runner = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
     import { join } from 'node:path';
@@ -431,22 +488,23 @@ test('cancel stops a command recorded while the runner is shutting down', async 
     });
     setInterval(() => {}, 1000);
   `,
-    ],
-    { env: { ...process.env, RUN_DIR: state.dir }, stdio: 'ignore' },
-  );
-  const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
-  await mkdir(join(state.dir, 'lock'), { recursive: true });
-  await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
+      ],
+      { env: { ...process.env, RUN_DIR: state.dir }, stdio: 'ignore' },
+    );
+    const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
+    await mkdir(join(state.dir, 'lock'), { recursive: true });
+    await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
 
-  try {
-    const result = await cancelRun('handoff', { cwd: root });
-    assert.equal(result.status, 'cancelled');
-    const activeProcess = JSON.parse((await readFile(join(state.dir, 'active-command.json'))).toString());
-    assert.equal(processIsAlive(activeProcess.pid), false);
-  } finally {
-    if (processIsAlive(runner.pid)) runner.kill('SIGKILL');
-  }
-});
+    try {
+      const result = await cancelRun('handoff', { cwd: root });
+      assert.equal(result.status, 'cancelled');
+      const activeProcess = JSON.parse((await readFile(join(state.dir, 'active-command.json'))).toString());
+      assert.equal(processIsAlive(activeProcess.pid), false);
+    } finally {
+      if (processIsAlive(runner.pid)) runner.kill('SIGKILL');
+    }
+  },
+);
 
 test('cancel rejects a completed run without changing its status', async () => {
   const root = await fixture();
@@ -457,25 +515,33 @@ test('cancel rejects a completed run without changing its status', async () => {
   assert.equal(saved.status, 'completed');
 });
 
-test('cancel terminates a shell command process group and its child', async () => {
-  const root = await fixture();
-  const state = await RunState.open(join(root, '.loop/runs'), 'tree', { name: 'tree' });
-  await state.record({ status: 'running' });
-  const childPath = join(root, 'child.pid');
-  const command = spawn('sh', ['-c', `sleep 30 & child=$!; echo $child > ${JSON.stringify(childPath)}; wait $child`], {
-    detached: true,
-    stdio: 'ignore',
-  });
-  const childPid = Number((await waitForFile(childPath)).trim());
-  await writeFile(
-    join(state.dir, 'active-command.json'),
-    `${JSON.stringify({ pid: command.pid, processGroupId: command.pid })}\n`,
-  );
+test(
+  'cancel terminates a shell command process group and its child',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const root = await fixture();
+    const state = await RunState.open(join(root, '.loop/runs'), 'tree', { name: 'tree' });
+    await state.record({ status: 'running' });
+    const childPath = join(root, 'child.pid');
+    const command = spawn(
+      'sh',
+      ['-c', `sleep 30 & child=$!; echo $child > ${JSON.stringify(childPath)}; wait $child`],
+      {
+        detached: true,
+        stdio: 'ignore',
+      },
+    );
+    const childPid = Number((await waitForFile(childPath)).trim());
+    await writeFile(
+      join(state.dir, 'active-command.json'),
+      `${JSON.stringify({ pid: command.pid, processGroupId: command.pid })}\n`,
+    );
 
-  const result = await cancelRun('tree', { cwd: root });
-  assert.equal(result.status, 'cancelled');
-  assert.equal(processIsAlive(childPid), false);
-});
+    const result = await cancelRun('tree', { cwd: root });
+    assert.equal(result.status, 'cancelled');
+    assert.equal(processIsAlive(childPid), false);
+  },
+);
 
 test('clean previews and then removes only old completed runs', async () => {
   const root = await fixture();
@@ -502,7 +568,7 @@ test('clean removes a completed run worktree before its run directory', async ()
   const root = await fixture();
   const worktree = await mkdtemp(join(tmpdir(), 'loop-operation-tree-'));
   await git(root, 'worktree', 'add', '-b', 'feat/tree', worktree, 'master');
-  const state = await completedRun(root, 'tree', { worktree, branch: 'feat/tree' });
+  const state = await completedRun(root, 'tree', { worktree, branch: 'feat/tree', worktreeCreated: true });
   const saved = JSON.parse(await readFile(state.path, 'utf8'));
   saved.updatedAt = '2020-01-01T00:00:00.000Z';
   await writeFile(state.path, `${JSON.stringify(saved)}\n`);
@@ -516,7 +582,7 @@ async function completedTree(root, name) {
   const worktree = join(root, 'worktrees', name);
   const branch = `feat/${name}`;
   await git(root, 'worktree', 'add', '-b', branch, worktree, 'master');
-  const state = await completedRun(root, name, { worktree, branch });
+  const state = await completedRun(root, name, { worktree, branch, worktreeCreated: true });
   await ageRun(state);
   return { state, worktree, branch };
 }
@@ -568,14 +634,14 @@ test('clean keeps an existing unregistered directory and recognizes symlinked wo
   const unregistered = join(root, 'unregistered');
   await mkdir(unregistered);
   await writeFile(join(unregistered, 'file'), 'keep me');
-  const state = await completedRun(root, 'orphan', { worktree: unregistered });
+  const state = await completedRun(root, 'orphan', { worktree: unregistered, worktreeCreated: true });
   await ageRun(state);
 
   const alias = join(root, 'alias');
   await symlink(root, alias, 'junction');
   const worktree = join(root, 'tree');
   await git(root, 'worktree', 'add', '-b', 'feat/linked', worktree, 'master');
-  await ageRun(await completedRun(root, 'linked', { worktree: join(alias, 'tree') }));
+  await ageRun(await completedRun(root, 'linked', { worktree: join(alias, 'tree'), worktreeCreated: true }));
   await ageRun(await completedRun(root, 'main', { worktree: alias }));
 
   const result = await cleanRuns({ cwd: alias, yes: true, force: true });
@@ -784,7 +850,7 @@ test('operational commands honor a custom runsDir and surface a broken config im
   await completedRun(root, 'demo', { branch: 'feat/demo' });
   // completedRun writes under the default .loop/runs; move it to the configured dir.
   await mkdir(join(root, '.loop/custom-runs'), { recursive: true });
-  await exec('mv', [join(root, '.loop/runs/demo'), join(root, '.loop/custom-runs/demo')]);
+  await rename(join(root, '.loop/runs/demo'), join(root, '.loop/custom-runs/demo'));
 
   const listed = await listRuns({ cwd: root });
   assert.equal(listed.length, 1);
@@ -882,7 +948,7 @@ test('watch snapshots existing runs and coalesces simultaneous status and phase 
   assert.equal(events[1].phaseStartedAt, '2026-09-28T10:01:00.000Z');
   assert.deepEqual(events[1].stalled, { phase: 'gate', reason: 'round cap reached' });
   assert.equal(JSON.stringify(events[1]).includes('private detail'), false);
-  assert.equal(events[1].repo, root);
+  assert.equal(resolve(events[1].repo), resolve(root));
 });
 
 test('watch emits one decision event per new judge decision and review override', async () => {
@@ -1125,7 +1191,7 @@ test('watch keeps a persisted running run active while its command child lives',
   const state = await RunState.open(join(root, '.loop/runs'), 'child-active', { name: 'child-active' });
   await state.record({ status: 'running', currentPhase: 'implement' });
   await state.release();
-  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
   await writeFile(
     join(state.dir, 'active-command.json'),
     `${JSON.stringify({ pid: child.pid, processGroupId: child.pid })}\n`,
@@ -1142,7 +1208,7 @@ test('watch keeps a persisted running run active while its command child lives',
     }))
       events.push(event);
   } finally {
-    process.kill(-child.pid, 'SIGKILL');
+    child.kill('SIGKILL');
   }
 
   assert.equal(events[0].status, 'running');
@@ -1250,7 +1316,7 @@ test('watch reports appeared and removed runs independently across repositories'
     events.push(event);
 
   assert.deepEqual(
-    events.map(({ type, repo, name }) => ({ type, repo, name })),
+    events.map(({ type, repo, name }) => ({ type, repo: resolve(repo), name })),
     [
       { type: 'appeared', repo: first, name: 'same-name' },
       { type: 'appeared', repo: second, name: 'same-name' },
@@ -1283,3 +1349,176 @@ test('watch --once exits after the first appeared event', async () => {
   assert.equal(JSON.parse(output[0]).type, 'appeared');
   assert.equal(output.length, 1);
 });
+
+test('clean preserves reused manual and legacy worktrees even with --force', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [name, worktreeCreated] of /** @type {const} */ ([
+    ['manual', false],
+    ['legacy', undefined],
+  ])) {
+    const worktree = join(root, name);
+    await git(root, 'worktree', 'add', '-b', `feat/${name}`, worktree, 'master');
+    await writeFile(join(worktree, '.env'), 'keep');
+    await ageRun(await completedRun(root, name, { worktree, worktreeCreated }));
+  }
+  const result = await cleanRuns({ cwd: root, yes: true, force: true });
+  assert.deepEqual(result.removed, ['legacy', 'manual']);
+  for (const name of result.removed) assert.equal(await readFile(join(root, name, '.env'), 'utf8'), 'keep');
+});
+
+test('clean keeps its owned worktree while a second run on the branch is retained', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { worktree, branch } = await completedTree(root, 'owner');
+  const shared = await completedRun(root, 'shared', { worktree, branch, worktreeCreated: false });
+  const first = await cleanRuns({ cwd: root, yes: true, force: true });
+  assert.deepEqual(first.removed, []);
+  assert.equal(first.details[0].worktree, 'retained');
+  await readFile(join(worktree, 'README.md'));
+  await ageRun(shared);
+  const second = await cleanRuns({ cwd: root, yes: true });
+  assert.deepEqual(second.removed, ['owner', 'shared']);
+  await assert.rejects(readFile(join(worktree, 'README.md')), { code: 'ENOENT' });
+});
+
+test('portable cancellation stops a live command before releasing the run lock', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runsDir = join(root, '.loop', 'runs');
+  const state = await RunState.open(runsDir, 'portable-cancel', {});
+  await state.record({ status: 'running' });
+  const command = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => {
+    if (processIsAlive(command.pid)) command.kill();
+  });
+  await writeFile(join(state.dir, 'active-command.json'), JSON.stringify({ pid: command.pid }));
+  const result = await cancelRun('portable-cancel', { cwd: root });
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.lock.present, false);
+  assert.equal(processIsAlive(command.pid), false);
+});
+
+test('both run-reading APIs distinguish running from interrupted', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const state = await RunState.open(join(root, '.loop', 'runs'), 'shared-status', {});
+  await state.record({ status: 'running' });
+  for (const status of ['running', 'interrupted']) {
+    assert.equal((await getRun('shared-status', { cwd: root })).summary.status, status);
+    assert.equal((await getRunStatus(dirname(state.dir), 'shared-status')).status, status);
+    assert.equal((await listRunStatuses(dirname(state.dir)))[0].status, status);
+    await state.release();
+  }
+});
+
+test('doctor checks the selected publish backend and skips pipelines without publishing', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skipped = await doctor({ cwd: root });
+  assert.equal(skipped.ok, true);
+  assert.match(skipped.checks.find(({ name }) => name === 'publish').detail, /skipped/);
+  const configPath = join(root, 'loop.config.mjs');
+  await writeFile(
+    configPath,
+    `export default {
+    remote: 'forge', phases: ['publish'],
+    publish: { backend: {
+      precheck({ remote, base }) {
+        if (remote !== 'forge' || base !== 'master') throw new Error('unexpected precheck arguments');
+      },
+      view() {}, create() {}, update() {},
+    } },
+  };`,
+  );
+  const checked = await doctor({ cwd: root });
+  assert.equal(checked.ok, true);
+  assert.match(checked.checks.find(({ name }) => name === 'publish').detail, /precheck passed/);
+});
+
+test(
+  'hermetic timeout, cancel and stale-lock recovery remove containers after the client exits',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const root = await fixture();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const runtime = join(root, 'fake-runtime');
+    const runtimeScript = `#!/bin/sh
+set -eu
+storage=${JSON.stringify(root)}
+case "$1" in
+  run)
+    shift 5
+    : > "$storage/$1"
+    exec sleep 30
+    ;;
+  rm)
+    test ! -f "$storage/block-removal" && rm -f "$storage/$3"
+    ;;
+  ps)
+    name=${'${4#name=}'}
+    if test -f "$storage/$name"; then printf '%s\\n' "$name"; fi
+    ;;
+esac
+`;
+    await writeFile(runtime, runtimeScript, { mode: 0o755 });
+    await writeFile(
+      join(root, 'loop.config.mjs'),
+      `export default {
+    phases: ['gate'], gate: ['true'], hermetic: { runtime: ${JSON.stringify(runtime)} },
+  };`,
+    );
+    const { hermeticInvocation, runPhaseCommand } = await import('../src/hermetic.mjs');
+    const runsDir = join(root, '.loop', 'runs');
+
+    for (const scenario of ['timeout', 'recovery', 'cancel']) {
+      const state = await RunState.open(runsDir, scenario, {}, { lock: scenario === 'timeout' });
+      await state.record({ status: 'running' });
+      const execution = hermeticInvocation({
+        settings: { runtime, image: 'fixture', networks: [], env: [], secrets: [] },
+        command: 'true',
+        args: [],
+        cwd: root,
+      });
+      const { container } = execution;
+      const activeProcessPath = join(state.dir, 'active-command.json');
+      const marker = join(root, container.name);
+      if (scenario === 'timeout') {
+        const expectedTimeout = assert.rejects(runPhaseCommand(execution, { timeoutMs: 500, activeProcessPath }), {
+          code: 'ETIMEDOUT',
+        });
+        await waitForFile(marker);
+        assert.deepEqual(JSON.parse(await readFile(activeProcessPath, 'utf8')).container, container);
+        await expectedTimeout;
+        await state.release();
+      } else {
+        await mkdir(join(state.dir, 'lock'));
+        await writeFile(join(state.dir, 'lock', 'owner-99999999-cafe'), '{"pid":99999999}');
+        await writeFile(activeProcessPath, JSON.stringify({ container }));
+        await writeFile(marker, 'the container outlived its client');
+        const block = join(root, 'block-removal');
+        await writeFile(block, '');
+        const recover = () => RunState.open(runsDir, scenario, {}, { resume: true, runtimes: new Set([runtime]) });
+        await assert.rejects(cancelRun(scenario, { cwd: root }), /Could not confirm removal/);
+        if (scenario === 'recovery') {
+          // Recovery takes ownership of the lock. Simulate a failed recovery
+          // process exiting so this process can retry against the same evidence.
+          await assert.rejects(recover(), /Could not confirm removal/);
+          const lockDir = join(state.dir, 'lock');
+          assert.equal((await readdir(lockDir)).length, 1);
+          await rm(lockDir, { recursive: true });
+          await mkdir(lockDir);
+          await writeFile(join(lockDir, 'owner-99999999-cafe'), '{"pid":99999999}');
+        }
+        await readFile(activeProcessPath);
+        await rm(block);
+        if (scenario === 'recovery') await (await recover()).release();
+        else assert.equal((await cancelRun(scenario, { cwd: root })).status, 'cancelled');
+      }
+      await assert.rejects(readFile(marker), { code: 'ENOENT' });
+      await assert.rejects(readFile(activeProcessPath), { code: 'ENOENT' });
+    }
+  },
+);

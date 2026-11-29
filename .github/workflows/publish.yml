@@ -40,6 +40,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check public release tree
+        run: node .github/scripts/check-public-tree.mjs --release
+
+      - name: Type check
+        run: npm run typecheck
+
       - name: Test
         run: npm run test
 

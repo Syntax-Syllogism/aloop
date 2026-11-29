@@ -4,7 +4,7 @@ import { runCommand } from './command.mjs';
 import { GitFacade } from './git.mjs';
 import { gitlabBackend } from './backends/gitlab.mjs';
 
-const PR_FIELDS = 'url,baseRefName,headRefOid,isDraft,number';
+const PR_FIELDS = 'url,baseRefName,headRefOid,isDraft,number,state';
 const MERGED_PULL_REQUESTS_QUERY = `
   query($owner: String!, $repo: String!, $branch: String!, $base: String!, $endCursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -144,6 +144,9 @@ function assertVerifiedPullRequest(pullRequest, { base, branch, localSha, draft 
   if (!pullRequest || typeof pullRequest !== 'object') {
     throw new PublishError(`No pull request exists for branch ${branch} after publishing.`);
   }
+  if (pullRequest.state !== 'OPEN') {
+    throw new PublishError(`Pull request for ${branch} is not open (state: ${pullRequest.state ?? 'unknown'}).`);
+  }
   if (pullRequest.baseRefName !== base) {
     throw new PublishError(
       `Pull request base ${pullRequest.baseRefName ?? '(none)'} does not match configured base ${base}.`,
@@ -213,7 +216,8 @@ export async function publish(options = {}) {
     }
 
     const existing = await selectedBackend.view({ remote, branch, base });
-    if (existing) {
+    const update = existing?.state === 'OPEN';
+    if (update) {
       await selectedBackend.update({
         remote,
         branch,
@@ -239,7 +243,7 @@ export async function publish(options = {}) {
     return {
       localSha,
       remoteSha,
-      created: !existing,
+      created: !update,
       pullRequest,
     };
   } finally {

@@ -42,7 +42,7 @@ jobs:
       - name: Test native Windows platform suite
         if: runner.os == 'Windows'
         shell: bash
-        run: npm test -- test/platform.test.mjs
+        run: npm test -- test/platform.test.mjs test/operations.test.mjs
 
   windows-native:
     name: Windows (native PowerShell, no sh)
@@ -91,3 +91,34 @@ jobs:
 
       - name: Test structured/per-platform gate and setup commands
         run: npm test -- --test-name-pattern="normalizeCommandEntry|normalizeCommandList|gate commands accept argv entries|gate commands accept per-platform entries|setup commands accept argv entries|loadConfig fails fast on a posix-only gate command|loadConfig accepts argv and per-platform gate commands" test/loop.test.mjs
+
+  public-tree:
+    name: Public release tree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: node .github/scripts/check-public-tree.mjs
+
+  hermetic-linux:
+    name: Linux hermetic runtime
+    runs-on: ubuntu-latest
+    env:
+      ALOOP_HERMETIC_RUNTIME: docker
+      ALOOP_HERMETIC_IMAGE: aloop-hermetic-ci:local
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build and verify runtime image
+        run: |
+          docker build --tag "$ALOOP_HERMETIC_IMAGE" - <<'EOF'
+          FROM alpine:3.22
+          RUN apk add --no-cache git
+          EOF
+          docker run --rm --init "$ALOOP_HERMETIC_IMAGE" sh -c 'git --version && command -v wget'
+      - name: Test real container boundary
+        run: node --test --test-name-pattern='real hermetic runtime' test/loop.test.mjs

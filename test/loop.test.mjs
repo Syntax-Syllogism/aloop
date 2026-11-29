@@ -17,6 +17,7 @@ import {
   loadConfig,
   loadRunsDir,
 } from '../src/config.mjs';
+import { runCommand } from '../src/command.mjs';
 import {
   adapterFor,
   agentForPhase,
@@ -252,6 +253,7 @@ test('publish pushes an attested SHA and verifies a created pull request', async
           number: 42,
           baseRefName: 'master',
           headRefOid: approvedSha,
+          state: 'OPEN',
           isDraft: true,
         };
       },
@@ -351,6 +353,7 @@ test('publish updates an existing pull request instead of creating a duplicate',
     number: 7,
     baseRefName: 'master',
     headRefOid: approvedSha,
+    state: 'OPEN',
     isDraft: true,
   };
   await writeFile(join(runDir, 'pr.md'), 'Title: Refresh the feature\n\nUpdated body.\n');
@@ -422,7 +425,7 @@ if [ "$1" = pr ] && [ "$2" = view ]; then
   exit 1
 fi
 if [ "$1" = pr ] && [ "$2" = create ]; then
-  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'$FAKE_SHA'","isDraft":true}' > "$FAKE_PR_STATE"
+  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'$FAKE_SHA'","isDraft":true,"state":"OPEN"}' > "$FAKE_PR_STATE"
   exit 0
 fi
 if [ "$1" = pr ] && [ "$2" = edit ]; then exit 0; fi
@@ -519,6 +522,7 @@ test('the GitHub publish backend binds every PR command to the configured remote
           number: 42,
           baseRefName: 'master',
           headRefOid: approvedSha,
+          state: 'OPEN',
           isDraft: true,
         };
         return { stdout: '', stderr: '' };
@@ -3684,6 +3688,11 @@ fs.writeFileSync(${JSON.stringify(marker)}, 'ran');
   assert.match(lines.join('\n'), /cost usage is unavailable; the dollar budget cannot be enforced/);
 });
 
+test('runCommand reports the exit code when a child exits without reading stdin', async () => {
+  const input = 'x'.repeat(8 * 1024 * 1024);
+  await assert.rejects(runCommand(process.execPath, ['-e', 'process.exit(23)'], { input }), { code: 23 });
+});
+
 test('a failing implementation agent writes a stalled manifest entry before rejecting', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
@@ -3902,7 +3911,7 @@ if [ "$1" = pr ] && [ "$2" = view ]; then
 fi
 if [ "$1" = pr ] && [ "$2" = create ]; then
   head=$(git rev-parse HEAD)
-  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'"$head"'","isDraft":true}' > "$FAKE_PR_STATE"
+  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'"$head"'","isDraft":true,"state":"OPEN"}' > "$FAKE_PR_STATE"
   exit 0
 fi
 exit 1
@@ -3996,6 +4005,7 @@ esac
     number: 42,
     baseRefName: 'master',
     headRefOid: review.verdict.sha,
+    state: 'OPEN',
     isDraft: true,
   });
   assert.equal(publishPhase.remoteSha, review.verdict.sha);
@@ -4396,6 +4406,8 @@ test('setup is skipped when resuming a reused worktree', async () => {
   }
 
   assert.equal(await readFile(join(worktreeRoot, 'ss-demo-feature/setup-count'), 'utf8'), 'setup\n');
+  const state = await openFixtureState(join(root, '.loop/runs'), 'ss-demo-feature', {});
+  assert.equal(state.data.worktreeCreated, true);
 });
 
 test('setup is skipped during a dry run', async () => {
@@ -7551,7 +7563,10 @@ test('hermetic invocation denies network by default and mounts declared paths', 
     env: { PATH: '/bin', CI: '1' },
   });
   assert.equal(invocation.command, 'docker');
-  assert.deepEqual(invocation.args.slice(0, 6), ['run', '--rm', '--workdir', '/worktree', '--network', 'none']);
+  assert.deepEqual(invocation.args.slice(0, 6), ['run', '--rm', '--init', '-i', '--name', invocation.container.name]);
+  assert.deepEqual(invocation.args.slice(6, 10), ['--workdir', '/worktree', '--network', 'none']);
+  assert.deepEqual(invocation.env, { PATH: '/bin', CI: '1' });
+  assert.ok(!invocation.args.includes('PATH'));
   assert.ok(invocation.args.includes('type=bind,src=/worktree,dst=/worktree,readonly'));
   assert.ok(invocation.args.includes('type=bind,src=/run,dst=/run'));
   assert.ok(invocation.args.includes('--env') && invocation.args.includes('CI'));
@@ -7585,6 +7600,7 @@ test('a hermetic agent is wrapped by the configured runtime and recorded in the 
 import { appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2);
+if (args[0] === 'rm' || args[0] === 'ps') process.exit(0);
 appendFileSync(process.env.FAKE_RUNTIME_LOG, JSON.stringify(args) + '\\n');
 const workdir = args[args.indexOf('--workdir') + 1];
 const imageIndex = args.indexOf('fixture-image');
@@ -7632,14 +7648,8 @@ process.exit(result.status ?? 1);
   assert.notEqual(summary.worktree, root, 'the integration path must use the default linked worktree');
   assert.equal(await readFile(join(summary.worktree, 'hermetic.txt'), 'utf8'), 'ran\n');
   const runtimeArgs = JSON.parse((await readFile(runtimeLog, 'utf8')).trim());
-  assert.deepEqual(runtimeArgs.slice(0, 6), [
-    'run',
-    '--rm',
-    '--workdir',
-    summary.worktree,
-    '--network',
-    'registry-net',
-  ]);
+  assert.deepEqual(runtimeArgs.slice(0, 5), ['run', '--rm', '--init', '-i', '--name']);
+  assert.deepEqual(runtimeArgs.slice(6, 10), ['--workdir', summary.worktree, '--network', 'registry-net']);
   assert.ok(runtimeArgs.some((arg) => arg === `type=bind,src=${summary.worktree},dst=${summary.worktree}`));
   assert.ok(runtimeArgs.some((arg) => arg === `type=bind,src=${join(root, '.git')},dst=${join(root, '.git')}`));
   const snapshot = JSON.parse(await readFile(join(summary.runDir, 'snapshot.json'), 'utf8'));
@@ -7682,6 +7692,7 @@ async function detectHermeticIntegrationRuntime() {
 test('real hermetic runtime mounts the default worktree and enforces network policy', async (t) => {
   const capability = await detectHermeticIntegrationRuntime();
   if (!capability) {
+    assert.ok(!process.env.ALOOP_HERMETIC_IMAGE, 'the configured runtime and image must be usable');
     t.skip('set ALOOP_HERMETIC_IMAGE to a local Docker/Podman image containing git, sh, and wget');
     return;
   }
@@ -7712,9 +7723,9 @@ test('real hermetic runtime mounts the default worktree and enforces network pol
   },
   engines: { default: 'commit', 'deny-network': 'deny', 'allow-network': 'allow' },
   phases: [
-    { name: 'commit', kind: 'agent', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
-    { name: 'deny-network', kind: 'agent', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
-    { name: 'allow-network', kind: 'agent', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: ['host'] } },
+    { name: 'commit', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
+    { name: 'deny-network', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
+    { name: 'allow-network', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: ['host'] } },
   ],
 };
 `,
@@ -7873,4 +7884,174 @@ test('on-repeat requires a configured judge and preserves misconfiguration error
         : /judge.kind must be/,
     );
   }
+});
+
+test('loadConfig validates core configuration ranges and types', async () => {
+  const { root } = await repoFixture();
+  for (const [options, message] of [
+    [{ maxRounds: 0 }, /maxRounds.*positive integer/],
+    [{ maxRounds: '3' }, /maxRounds.*positive integer/],
+    [{ phases: [{ name: 'review', maxRounds: -1 }] }, /review.*maxRounds.*positive integer/],
+    [{ phases: [{ name: 'review', retry: { maxRounds: 1.5 } }] }, /review.*retry.maxRounds.*positive integer/],
+    [{ timeoutMs: '60m' }, /timeoutMs.*integer/],
+    [{ timeoutMs: 2 ** 31 }, /timeoutMs.*2147483647/],
+    [{ timeoutMs: -1 }, /timeoutMs.*integer/],
+    [{ worktrees: 'false' }, /worktrees.*boolean/],
+    [{ baseBranch: ' ' }, /baseBranch.*non-empty string/],
+    [{ branchPrefix: false }, /branchPrefix.*string/],
+    [{ runsDir: null }, /runsDir.*non-empty string/],
+  ]) {
+    await assert.rejects(loadConfig(root, options), message);
+  }
+  const disabled = await loadConfig(root, { timeoutMs: 0, branchPrefix: '' });
+  assert.equal(disabled.timeoutMs, 0);
+  assert.equal(disabled.branchPrefix, '');
+});
+
+test('dry-run prints argv and per-platform commands for setup and gates', async () => {
+  const { root, workItem } = await repoFixture({
+    config: `export default {
+      setup: [{ argv: ['node', 'file with spaces.js'] }, { posix: 'echo platform-setup', windows: 'echo platform-setup' }],
+      gate: [{ argv: ['node', 'ci with spaces.js'] }, { posix: 'echo platform-gate', windows: 'echo platform-gate' }],
+      phases: [
+        'gate',
+        { name: 'review', repair: [
+          'address',
+          { name: 'verify', kind: 'gate', commands: [{ argv: ['node', 'repair with spaces.js'] }] },
+        ] },
+        'address',
+      ],
+    };`,
+  });
+  const { text } = await captureTerminal(() =>
+    runLoop({ args: { taskFile: workItem, cwd: root, yes: true, dryRun: true } }),
+  );
+  assert.match(text, /setup\s+: .*file with spaces\.js.*echo platform-setup/);
+  assert.match(text, /would run: .*ci with spaces\.js.*echo platform-gate/);
+  assert.doesNotMatch(text, /\[object Object\]/);
+});
+
+test('malformed verdict retries retain both engine attempts and usage', async () => {
+  const script = `
+const fs = require('node:fs');
+const verdict = process.argv[1].split('write this JSON to ')[1].split(String.fromCharCode(96))[1];
+const marker = verdict + '.attempted';
+fs.writeFileSync(verdict, fs.existsSync(marker) ? '{"verdict":"APPROVED","blocking":[]}' : '{');
+fs.writeFileSync(marker, '');
+`;
+  const { root, workItem } = await repoFixture({
+    config: `export default {
+      phases: [{ name: 'review', repair: [], retry: { maxAttempts: 2 } }],
+      engines: { default: 'fixture' },
+      adapters: { fixture: {
+        command: ({ prompt }) => ({ command: process.execPath, args: ['-e', ${JSON.stringify(script)}, prompt] }),
+        usage: () => ({ tokens: 10, cost: 0.25 }),
+      } },
+    };`,
+  });
+  const { summary } = await captureTerminal(() => runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }));
+  assert.equal(summary.stalled, null);
+  const manifest = JSON.parse(await readFile(join(summary.runDir, 'manifest.json'), 'utf8'));
+  const [invalid, valid] = manifest.phases;
+  assert.equal(invalid.status, 'stalled');
+  assert.match(invalid.failure.reason, /JSON|verdict/i);
+  assert.match(invalid.promptHash, /^[0-9a-f]+$/);
+  assert.equal(valid.verdict.verdict, 'APPROVED');
+  assert.equal(computeRunMetrics(manifest).total.tokens, 20);
+  assert.equal(computeRunMetrics(manifest).total.cost, 0.5);
+});
+
+test('resume enforces token and dollar budgets after bookkeeping entries', async () => {
+  /** @type {import('../src/types.js').ManifestEntry[]} */
+  const bookkeeping = [
+    { phase: 'next', kind: 'agent', status: 'stalled', engine: null },
+    { phase: 'publish', kind: 'publish', status: 'stalled', engineInvoked: false },
+    { phase: 'implement', kind: 'agent', status: 'completed', engineInvoked: false },
+    { phase: 'review', kind: 'agent', aggregate: true },
+  ];
+  for (const budget of [{ tokens: 10 }, { usd: 1 }]) {
+    for (const entry of bookkeeping) {
+      const { root, workItem } = await repoFixture({
+        config: `export default {
+          phases: [{ name: 'next', kind: 'agent' }], budget: ${JSON.stringify(budget)},
+        };`,
+      });
+      const run = await RunState.open(join(root, '.loop/runs'), 'ss-demo-feature', { branch: 'feat/ss-demo-feature' });
+      run.manifest.append({ phase: 'writer', kind: 'agent', engineInvoked: true, tokens: 10, cost: 1 });
+      run.manifest.append(entry);
+      await run.record({ status: 'stalled' });
+      await run.release();
+      const { summary } = await captureTerminal(() =>
+        runLoop({ args: { taskFile: workItem, cwd: root, yes: true, resume: true } }),
+      );
+      assert.equal(summary.stalled.reason, `budget exhausted: ${Object.keys(budget)[0]}`);
+    }
+  }
+});
+
+test('artifact-only agents have no snapshot origin and stall if they change repository refs', async () => {
+  const script = `
+const { execFileSync } = require('node:child_process');
+const snapshot = process.cwd();
+if (execFileSync('git', ['remote'], { cwd: snapshot }).toString().trim()) throw new Error('unexpected snapshot remote');
+execFileSync('git', ['-C', process.argv[1], 'tag', 'artifact-ref-change']);
+`;
+  const { root, workItem } = await repoFixture({
+    config: `import { fileURLToPath } from 'node:url';
+    export default {
+      phases: ['pr-description'],
+      adapters: { fixture: { command: () => ({ command: process.execPath, args: [
+        '-e', ${JSON.stringify(script)}, fileURLToPath(new URL('.', import.meta.url)),
+      ] }) } },
+      engines: { default: 'fixture' },
+    };`,
+  });
+  const { summary } = await captureTerminal(() => runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }));
+  assert.match(summary.stalled.reason, /changed repository refs/);
+});
+
+test('publish creates a new PR after a closed or merged PR and requires an open receipt', async () => {
+  const runDir = await mkdtemp(join(tmpdir(), 'loop-publish-'));
+  const prBodyPath = join(runDir, 'pr.md');
+  await writeFile(prBodyPath, 'Title: Reused branch\n\nNew pull request.\n');
+  const approvedSha = 'e'.repeat(40);
+  const git = { cwd: runDir, push: async () => {}, lsRemote: async () => approvedSha };
+  for (const state of ['CLOSED', 'MERGED']) {
+    const oldRequest = {
+      state,
+      number: 7,
+      headRefOid: approvedSha,
+      baseRefName: 'master',
+      isDraft: true,
+      url: 'https://github.com/example/project/pull/7',
+    };
+    let receipt = oldRequest;
+    const backend = {
+      precheck: async () => {},
+      view: async () => receipt,
+      create: async () => {
+        receipt = { ...oldRequest, state: 'OPEN', number: 8, url: 'https://github.com/example/project/pull/8' };
+      },
+      update: async () => assert.fail('a non-open pull request must never be updated'),
+    };
+    const options = { git, approvedSha, prBodyPath, remote: 'origin', branch: 'feat/reused', base: 'master', backend };
+    const result = await publish(options);
+    assert.equal(result.created, true);
+    assert.equal(result.pullRequest.number, 8);
+    receipt = oldRequest;
+    await assert.rejects(publish({ ...options, backend: { ...backend, create: async () => {} } }), /is not open/);
+  }
+});
+
+test('a new run records an existing manual checkout as unowned', async () => {
+  const { root, workItem, worktreeRoot } = await repoFixture({
+    config: `export default { phases: ['gate'], gate: [{ argv: [process.execPath, '--version'] }] };`,
+  });
+  const worktree = join(worktreeRoot, 'manual');
+  await git(root, 'worktree', 'add', '-b', 'feat/ss-demo-feature', worktree, 'master');
+  const { summary } = await captureTerminal(() => runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }));
+  assert.equal(summary.stalled, null);
+  assert.equal(resolve(summary.worktree), resolve(worktree));
+  const state = await openFixtureState(dirname(summary.runDir), 'ss-demo-feature', {});
+  assert.equal(state.data.worktreeCreated, false);
 });
