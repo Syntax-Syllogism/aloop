@@ -1,5 +1,6 @@
 ---
 title: Agentic loop runner
+description: "The full aloop reference: usage, configuration, phases, the verdict contract, stopping conditions, prompts, and isolation."
 ---
 
 # Agentic loop runner

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-11-29
+
+### Added
+
+- The docs site now publishes `llms.txt`, an index of every page for coding agents, through docs theme 0.5.0
+
+### Fixed
+
+- The docs site sidebar is now flat; pages no longer appear nested under `..` › `docs`
+
 ## [0.13.1] - 2026-11-25
 
 ### Added
