@@ -71,6 +71,8 @@ Agent phases that must commit save their first-attempt `HEAD` in `state.json` un
 
 Real runs take a single-host lock in their run directory before loading or changing state. A second process aimed at the same slug fails immediately and reports the owner's PID. Wait for that process to finish. If it crashed, rerun the command. aloop takes over the stale lock once it confirms the PID is gone.
 
+The lock belongs to one run's slug, so runs with different names don't contend for it. With worktrees enabled they can run side by side in the same repository. See [Isolation and state](loop.md#isolation-and-state).
+
 Lock creation and stale-lock takeover are race-safe. An interrupted initial lock write can be recovered. A malformed or unreadable lock fails closed, so two runners never proceed with uncertain ownership. Locks are released when the run completes and on normal process exit. This protects processes on one host. It's not a distributed lock.
 
 `--dry-run` is read-only. It creates no run metadata and no lock.

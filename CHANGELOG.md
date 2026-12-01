@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-01
+
+### Fixed
+
+- Parallel runs in the same repository no longer stall each other: review and other artifact-only phases stop only when their own run branch or a tag changes; other branches and remote refs moved by concurrent runs are ignored with a warning
+
 ## [0.13.3] - 2026-11-29
 
 ### Fixed

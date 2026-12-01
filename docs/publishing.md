@@ -19,7 +19,7 @@ Summarizes the implementation, validation, review outcome, and deliberate
 out-of-scope work.
 ```
 
-The description phase must not commit, push, or call a pull-request service. Aloop checks the worktree status, HEAD, and repository refs around the description phase.
+The description phase must not commit, push, or call a pull-request service. Changes to the run worktree's status or HEAD, the run's branch ref, or any tag ref stall the description phase. Changes to other refs generate a warning when the phase otherwise passes.
 
 ## Publish safeguards
 

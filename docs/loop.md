@@ -371,7 +371,7 @@ If an array holds more than one value, the most restrictive wins: `read-only`, t
 
 The runner gives an agent adapter `permissions`, `artifactOnly`, and a permission-filtered `addDirs` list. For artifact-only invocations, the working directory is the disposable source snapshot, and the only writable added directories are the run directory and any task-file directory the phase requires.
 
-The built-in adapters use their write-capable headless mode in every case, so the verdict, review, and PR-description files can be written. That's Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--mode accept-edits` with `--dangerously-skip-permissions`, and Gemini `--approval-mode yolo` with `--skip-trust`. Host execution provides no filesystem sandbox for auto-approve engines. The snapshot has no origin remote, and aloop checks the real repository's HEAD, refs, and worktree status after artifact-only agents run. Enable hermetic mode when filesystem enforcement is required.
+The built-in adapters use their write-capable headless mode in every case, so the verdict, review, and PR-description files can be written. That's Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--mode accept-edits` with `--dangerously-skip-permissions`, and Gemini `--approval-mode yolo` with `--skip-trust`. Host execution provides no filesystem sandbox for auto-approve engines. The snapshot has no origin remote. After artifact-only agents run, aloop stalls on changes to the run worktree's HEAD or status, the run's branch ref, or any tag ref. Changes to other refs, including the base branch, other runs' branches, and remote-tracking refs, generate a warning in the terminal and phase log when the phase otherwise passes. Enable hermetic mode when filesystem enforcement is required.
 
 A custom adapter gets the same `cwd` and `addDirs` contract. It must map `permissions` to its own sandbox and approval flags, and aloop can't verify them. Its process is still subject to the driver's post-review tree check.
 
@@ -621,7 +621,9 @@ At run time the preset activates the packaged prompt overrides without copying t
 
 ## Isolation and state
 
-Each run gets a `git worktree` off `baseBranch`. Concurrent runs can't stomp on each other, and a failed run is discarded without touching your checkout. `--base-branch <branch>` overrides `baseBranch` for one run. The resolved base is saved in `state.json`, so `--resume` stays on the branch the run started from. Passing a different base while resuming fails.
+With worktrees enabled, runs with distinct names can run in parallel in the same repository. Each run gets its own worktree and branch off `baseBranch`. During artifact-only phases, changes to other runs' branches generate warnings and execution continues. A failed run leaves your checkout untouched.
+
+`--base-branch <branch>` overrides `baseBranch` for one run. The resolved base is saved in `state.json`, so `--resume` stays on the branch the run started from. Passing a different base while resuming fails.
 
 Logs, verdicts, `state.json`, `manifest.json`, and `snapshot.json` live in `.loop/runs/<slug>/` in the main repository. That's outside the worktree, so they survive its removal. Add `.loop/runs/` to `.gitignore`. See [Run state and recovery](run-state.md) for the on-disk artefacts, locking, schema compatibility, and crash recovery.
 
@@ -669,6 +671,7 @@ Entry conventions:
 - `gateReceipts` records each gate command that ran, with exit code and duration. A failing gate includes the earlier successful commands and the failed one, and stops there.
 - Agent entries include the effective `engine` descriptor (`name`, plus any configured `model` or `effort`). Gate entries use `null` and report no model usage.
 - Agent entries may include numeric `tokens` and `cost` when the adapter reports them. `durationMs` is recorded for every phase action that runs. Skipped entries have no usage values.
+- Agent entries may include `warnings`, an array of non-blocking `{ code, refs }` findings. The only code so far is `foreign-ref-change`: after an artifact-only phase, `refs` lists the refs outside this run's branch and tags that changed during a phase that otherwise passed. Those changes don't fail the phase.
 - Review and repair entries include their `round` when they belong to a review loop, so the metrics view can match verdicts and repairs to their round.
 - `verdict` appears on verdict entries. It holds the parsed verdict fields plus `sha`, binding the verdict to the reviewed `HEAD`.
 - A configured reviewer group records each role's verdict separately, followed by an aggregate verdict with `aggregate: true` and `reviewerSet`.

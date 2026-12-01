@@ -18,7 +18,7 @@ import {
 import { agentDiagnostic, diagnoseAgents, inlineAgentPrompt, resolveAgentDefinition } from './agents.mjs';
 import { resolveShell, runCommand } from './command.mjs';
 import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList } from './config.mjs';
-import { GitFacade } from './git.mjs';
+import { classifyRefChanges, GitFacade } from './git.mjs';
 import {
   hermeticEnvironment,
   hermeticInvocation,
@@ -594,7 +594,6 @@ async function runAgent(phase, ctx, variables) {
   const artifactOnly = !worktreeWrite;
   const sourceSnapshot = artifactOnly && !ctx.dryRun ? await createSourceSnapshot(ctx) : null;
   const agentRepo = sourceSnapshot?.path ?? ctx.worktree;
-  const refs = () => ctx.git.output(['for-each-ref', '--format=%(refname) %(objectname)']);
 
   try {
     const promptVariables = {
@@ -709,7 +708,8 @@ async function runAgent(phase, ctx, variables) {
     // Only stdout carries the engine's structured stream; stderr is already
     // human text and passes through, so a vendor warning is never swallowed.
     const warn = async (diagnostic) => {
-      const text = `⚠ agent ${phase.name}: ${diagnostic.message}\n  → ${diagnostic.hint} (${diagnostic.docs})`;
+      const details = diagnostic.hint ? `\n  → ${diagnostic.hint} (${diagnostic.docs})` : '';
+      const text = `⚠ agent ${phase.name}: ${diagnostic.message}${details}`;
       if (!ctx.agentDiagnostics.some((item) => item.phase === phase.name && item.code === diagnostic.code)) log(text);
       await tee(logFile, `${text}\n`);
     };
@@ -731,7 +731,7 @@ async function runAgent(phase, ctx, variables) {
       writeOutput(text);
       pendingLogWrites.push(tee(logFile, text));
     };
-    const refsBefore = artifactOnly ? await refs() : null;
+    const refsBefore = artifactOnly ? await ctx.git.refs() : null;
     const statusBefore = artifactOnly ? await ctx.git.status() : null;
     let commandError;
     try {
@@ -777,16 +777,36 @@ async function runAgent(phase, ctx, variables) {
       runnerCommit = { message, sha: await ctx.git.revParse() };
     }
 
-    const outputSha = await ctx.git.revParse();
-    const repositoryChange =
+    const refsAfter = artifactOnly ? await ctx.git.refs() : null;
+    const refChanges =
+      refsBefore && refsAfter ? classifyRefChanges(refsBefore, refsAfter, { branch: variables.BRANCH }) : null;
+    const repositoryRefChange = refChanges?.blocking.length
+      ? `${phase.name} phase changed repository refs: ${refChanges.blocking.join(', ')}`
+      : null;
+    const ownRef = `refs/heads/${variables.BRANCH}`;
+    const ownRefDeleted = refsBefore?.has(ownRef) && !refsAfter?.has(ownRef);
+    const outputSha = await ctx.git.revParse().catch((error) => {
+      // Deleting the checked-out branch can leave HEAD without a commit.
+      if (!ownRefDeleted) throw error;
+      return null;
+    });
+    const worktreeChange =
       artifactOnly &&
       (outputSha !== inputSha
         ? `${phase.name} phase advanced HEAD from ${inputSha} to ${outputSha}`
         : statusBefore !== (await ctx.git.status())
           ? `${phase.name} phase changed files in the worktree`
-          : refsBefore !== (await refs())
-            ? `${phase.name} phase changed repository refs`
-            : null);
+          : null);
+    const repositoryChange = [worktreeChange, repositoryRefChange].filter(Boolean).join('\n') || null;
+    const warnings = [];
+    if (!repositoryChange && !commandError && refChanges?.ignored.length) {
+      const refs = refChanges.ignored;
+      const names = refs.slice(0, 10).join(', ');
+      const more = refs.length > 10 ? ` (+${refs.length - 10} more)` : '';
+      const code = 'foreign-ref-change';
+      await warn({ code, message: `refs changed outside this run during the phase (ignored): ${names}${more}` });
+      warnings.push({ code, refs });
+    }
     const manifest = manifestEntry(phase, ctx, {
       inputSha,
       outputSha,
@@ -800,6 +820,7 @@ async function runAgent(phase, ctx, variables) {
         ...(agentPrefix === undefined ? { wrappedPrompt: prompt } : {}),
       },
       artifacts: [`${phase.name}.log`],
+      ...(warnings.length ? { warnings } : {}),
       engine: engineRecord(agent),
       engineInvoked: true,
       ...(agentStatus ? { agentStatus } : {}),
@@ -839,6 +860,7 @@ async function runAgent(phase, ctx, variables) {
       agent,
       bytesEmitted,
       repositoryChange,
+      repositoryRefChange,
       execution: execution.policy,
       manifest,
     };

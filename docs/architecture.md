@@ -60,7 +60,7 @@ These modules support the orchestration layer:
 - `src/hermetic.mjs`: hermetic runtime policy
 - `src/adapters.mjs`: agent adapters, including each adapter's named-agent support (`agentSupport`)
 - `src/agents.mjs`: named-agent definitions (lookup, frontmatter parsing, inline prompt wrapping) and the setup diagnostics shared by `doctor` and runs. See [Named agents](agents.md).
-- `src/git.mjs`: Git operations
+- `src/git.mjs`: Git operations. `classifyRefChanges` sorts the refs that changed during an artifact-only phase into blocking changes (the run's own branch and tags) and ignored changes (every other ref). `pipeline.mjs` applies it in `runAgent`, not `policy.mjs`. See [Isolation and state](loop.md#isolation-and-state).
 - `src/operational-context.mjs`: resolves the repository root and runs directory for operator commands. It loads configuration with `loadConfig` when validation is requested, and otherwise uses a lenient loader that falls back to defaults only when no config file exists.
 - `src/operations.mjs` exports the operator commands. `src/run-read.mjs` supplies the lock-aware read model for both API and CLI callers. `src/run-control.mjs` handles cancellation, `src/run-clean.mjs` handles retention and cleanup, and `src/operational-setup.mjs` owns `init` and `doctor`. `src/run-lock.mjs` shares lock reading and liveness with `state.mjs`. See [Operational run commands](operations.md).
 - `src/publish.mjs`: the publish use case, the GitHub backend, and backend resolution. `src/backends/gitlab.mjs` holds the bundled GitLab backend and `glab` transport. See [Publishing](publishing.md).

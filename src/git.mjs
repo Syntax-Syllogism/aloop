@@ -1,5 +1,23 @@
 import { runCommand } from './command.mjs';
 
+/**
+ * @param {Map<string, string>} before
+ * @param {Map<string, string>} after
+ * @param {{ branch: string }} scope
+ * @returns {{ blocking: string[], ignored: string[] }} Sorted names of added, moved, or deleted refs.
+ */
+export function classifyRefChanges(before, after, { branch }) {
+  const ownRef = branch ? `refs/heads/${branch}` : null;
+  const blocking = [];
+  const ignored = [];
+  for (const ref of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    if (before.get(ref) === after.get(ref)) continue;
+    const changes = ref === ownRef || ref.startsWith('refs/tags/') ? blocking : ignored;
+    changes.push(ref);
+  }
+  return { blocking, ignored };
+}
+
 export class GitFacade {
   constructor(cwd, runner = runCommand) {
     this.cwd = cwd;
@@ -28,6 +46,20 @@ export class GitFacade {
 
   async revParse(ref = 'HEAD') {
     return this.output(['rev-parse', ref]);
+  }
+
+  /** @returns {Promise<Map<string, string>>} */
+  async refs() {
+    const output = await this.output(['for-each-ref', '--format=%(refname) %(objectname)']);
+    return new Map(
+      output
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const [ref, objectName] = line.split(' ');
+          return [ref, objectName];
+        }),
+    );
   }
 
   async diffNumstat(baseSha, headSha) {

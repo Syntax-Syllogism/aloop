@@ -579,12 +579,15 @@ async function runVerdictLoop(phase, ctx, baseVariables, operations) {
         reviewStatusBefore !== reviewStatusAfter ||
         agentResult.repositoryChange
       ) {
-        const reason =
+        const headChange =
           reviewInputSha !== reviewedSha
             ? `review phase advanced HEAD from ${reviewInputSha} to ${reviewedSha}; review changes must be gated and reviewed in a later round`
             : expectedSha !== reviewInputSha
               ? `HEAD changed from ${expectedSha} to ${reviewInputSha} before review phase ${reviewer.name}`
-              : `${agentResult.repositoryChange || 'review phase changed files in the worktree'}; review must leave the worktree unchanged`;
+              : null;
+        const reason = headChange
+          ? [headChange, agentResult.repositoryRefChange].filter(Boolean).join('\n')
+          : `${agentResult.repositoryChange || 'review phase changed files in the worktree'}; review must leave the worktree unchanged`;
         if (reviewInputSha !== reviewedSha) await invalidateGateCompletion(ctx.state, reviewInputSha);
         await recordManifest(ctx, { ...agentResult.manifest, status: 'stalled', failure: { reason } });
         return {
