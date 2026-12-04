@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { formatEvalSummaryTable, formatEvalTable, runEval, runEvalCell, summarizeEval } from '../src/eval.mjs';
+
+const exec = promisify(execFile);
 
 // A fake "approve everything" engine: it recognizes the review phase by the
 // verdict-file marker every review prompt contains, and otherwise applies
@@ -18,6 +26,7 @@ if (prompt.includes(marker)) {
   writeFileSync(path, JSON.stringify({ verdict: 'APPROVED', blocking: [] }));
 } else {
   const files = ${JSON.stringify(task.fix.files)};
+  console.log('fake agent progress');
   for (const rel of Object.keys(files)) {
     const full = join(process.cwd(), rel);
     mkdirSync(dirname(full), { recursive: true });
@@ -99,6 +108,43 @@ test('runEvalCell runs a task through the loop and reports completion, cost, and
   assert.equal(result.roundsToConverge, 1);
   assert.match(result.approvedSha, /^[0-9a-f]{40}$/);
   assert.equal(typeof result.durationMs, 'number');
+  const { worktree } = JSON.parse(await readFile(result.snapshotPath, 'utf8'));
+  const git = async (...args) => (await exec('git', args, { cwd: worktree })).stdout.trim();
+  assert.equal(await git('rev-parse', 'feat/greet-correct'), result.approvedSha);
+  assert.equal(await git('rev-parse', 'master'), await git('rev-parse', 'feat/greet-correct^'));
+  assert.match(await git('show', 'master:greet.js'), /TODO/);
+});
+
+test('aloop-eval --json keeps run progress and summaries off stdout, including quiet cells', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'aloop-eval-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const spec = join(dir, 'spec.mjs');
+  const task = { ...correctTask, files: { ...correctTask.files, 'loop.config.mjs': 'export default {};' } };
+  await writeFile(
+    spec,
+    `
+    ${fakeEngineConfigSource.toString()}
+    export const corpus = [${JSON.stringify(task)}];
+    export const matrix = [
+      { name: 'plain', configSource: fakeEngineConfigSource },
+      { name: 'quiet', configSource: fakeEngineConfigSource, runArgs: { quiet: true } }
+    ];
+  `,
+  );
+  const cli = fileURLToPath(new URL('../bin/eval.mjs', import.meta.url));
+  const { stdout, stderr } = await exec(process.execPath, [cli, spec, '--json']);
+  const { results, summaries } = JSON.parse(stdout);
+  assert.deepEqual(
+    results.map(({ completed }) => completed),
+    [true, true],
+  );
+  assert.deepEqual(
+    summaries.map(({ config }) => config),
+    ['plain', 'quiet'],
+  );
+  assert.match(stderr, /fake agent progress/);
+  assert.match(stderr, /output\s+: quiet/);
+  assert.equal(stderr.match(/Pipeline finished/g)?.length, 2);
 });
 
 test('runEvalCell detects an escaped defect via the held-out check', async () => {

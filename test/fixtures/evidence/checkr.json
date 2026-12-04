@@ -1,0 +1,41 @@
+{
+  "scenario": "version-cutover",
+  "startedAt": "2026-12-02T05:21:17.668Z",
+  "finishedAt": "2026-12-02T05:40:15.534Z",
+  "commit": "580d61158c5d229aae3f19cbaf8294d2731a3aef",
+  "dirty": true,
+  "packageVersion": null,
+  "org": {
+    "edition": "Developer Edition",
+    "instanceUrl": "https://platform-nosoftware-7130-dev-ed.scratch.my.salesforce.com",
+    "apiVersion": "67.0",
+    "scratch": true,
+    "sandbox": true,
+    "type": "scratch"
+  },
+  "identities": [],
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Completed v1 instance still saves after v2 publish",
+      "outcome": "passed",
+      "detail": ""
+    },
+    {
+      "name": "No-instance record is blocked by v2",
+      "outcome": "passed",
+      "detail": ""
+    },
+    {
+      "name": "Exactly one Published version and old version Historical",
+      "outcome": "passed",
+      "detail": ""
+    },
+    {
+      "name": "Published rule edits are rejected",
+      "outcome": "passed",
+      "detail": ""
+    }
+  ],
+  "metrics": {}
+}

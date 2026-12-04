@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-04
+
+### Added
+
+- Run scripted CLI evidence scenarios with local Git fixtures to verify review, recovery, publishing, and evidence receipts.
+- Added an advisory evidence phase to aloop runs
+
+### Changed
+
+- No-worktree mode checks out the run branch and keeps evaluation JSON output clean
+
+### Fixed
+
+- Agents can write Git metadata in no-worktree mode
+- When an artifact-only phase deletes its own run branch, the stall reason names the deleted ref without a misleading "advanced HEAD … to null" line
+
 ## [0.13.4] - 2026-12-01
 
 ### Fixed

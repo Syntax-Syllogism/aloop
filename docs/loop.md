@@ -44,6 +44,7 @@ By default, the runner asks before each phase. At the prompt, Enter or `y` runs 
       --phases a,b,c      Override the configured phase list
       --max-rounds <n>    Cap on review/repair rounds
       --no-judge          Disable a configured repeated-blocker judge for this run
+      --no-evidence       Skip configured evidence scenarios for this run
       --on-repeat <action> Judge action: stall or continue
       --from <phase>      Start at this phase (with --resume, re-run it even if complete)
       --preset <name|path> Activate a bundled preset or external preset directory
@@ -216,7 +217,7 @@ The chosen preset is saved in `state.json` and reused by `--resume`. For an exte
 
 Config loading rejects a phase order that would break publishing, before any worktree or agent work starts. Once phase descriptors and repair transitions are normalized, each publishing phase is checked against the latest verdict before it. A commit-producing phase (one whose `outputs` include `commit`) can't sit between that verdict and the publishing phase.
 
-The rule applies at every publishing boundary. So `review → docs → publish → final-review` is rejected: `docs` advances `HEAD` after `review` approved it, even though another verdict comes later. A publishing boundary is a `publish` phase, or a phase declared with `requiresCleanTree: true` or a pull-request output. The rule ensures each published `HEAD` is the tree approved by its latest gate-backed review.
+The rule applies at every publishing boundary. So `review → docs → publish → final-review` is rejected because `docs` advances `HEAD` after `review` approved it, even though another verdict comes later. A publishing boundary is a `publish` phase, a phase with a pull-request output, or a phase declared with `requiresCleanTree: true` outside the `evidence` kind. [Evidence](evidence.md) has its own placement and scoped commit rules.
 
 Move documentation and other commit-producing phases before the gate and review loop. The loader names the offending phases and never reorders your config silently. Pipelines with no verdict before a publishing phase, or with no publishing boundary, aren't subject to this check.
 
@@ -224,7 +225,7 @@ Optional runtime isolation is configured separately from phase permissions. See 
 
 ### Engines
 
-An `engines` entry can be an engine-name string, or a descriptor with optional `name`, `model`, `effort`, and `agent`. `default` must name an engine. Every agent phase can have an entry: built-ins include `implement`, `docs`, `review`, `address`, and `pr-description`; enabled review roles add `review-security`, `review-api-compat`, and `review-test-quality`.
+An `engines` entry can be an engine-name string, or a descriptor with optional `name`, `model`, `effort`, and `agent`. `default` must name an engine. Built-in phases with an agent include `implement`, `docs`, `review`, `address`, `evidence`, and `pr-description`. Enabled review roles add `review-security`, `review-api-compat`, and `review-test-quality`.
 
 Phase entries inherit from their base after command-line `--engine`, `--model`, and `--effort` changes have been applied to `default`:
 
@@ -379,15 +380,16 @@ Hermetic execution is a separate opt-in boundary around agent and gate commands.
 
 ## Phases
 
-| Phase            | Kind   | Role                                                                                                   | Permission       | Interactive policy                   |
-| ---------------- | ------ | ------------------------------------------------------------------------------------------------------ | ---------------- | ------------------------------------ |
-| `implement`      | agent  | Writes code to spec and commits it                                                                     | `write-worktree` | Required                             |
-| `docs`           | agent  | Documentation-as-built pass. Commits docs changes.                                                     | `write-worktree` | Optional; may be skipped             |
-| `gate`           | shell  | Runs the `gate` commands. Exit code decides.                                                           | `read-only`      | Required                             |
-| `review`         | agent  | Emits a verdict and writes prose to `RUN_DIR`. The work-item preset may append it to the task file.    | `read-only`      | Required                             |
-| `address`        | agent  | Fixes and commits verdict findings, or records a written rebuttal                                      | `write-worktree` | Runs within the required review loop |
-| `pr-description` | agent  | Writes the title and body to `{{RUN_DIR}}/pr.md` without changing the worktree                         | `read-only`      | Required                             |
-| `publish`        | driver | Pushes the attested branch, then creates or updates and verifies the PR through the configured backend | `publish`        | Required                             |
+| Phase            | Kind     | Role                                                                                                   | Permission       | Interactive policy                   |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------ | ---------------- | ------------------------------------ |
+| `implement`      | agent    | Writes code to spec and commits it                                                                     | `write-worktree` | Required                             |
+| `docs`           | agent    | Documentation-as-built pass. Commits docs changes.                                                     | `write-worktree` | Optional; may be skipped             |
+| `gate`           | shell    | Runs the `gate` commands. Exit code decides.                                                           | `read-only`      | Required                             |
+| `review`         | agent    | Emits a verdict and writes prose to `RUN_DIR`. The work-item preset may append it to the task file.    | `read-only`      | Required                             |
+| `address`        | agent    | Fixes and commits verdict findings, or records a written rebuttal                                      | `write-worktree` | Runs within the required review loop |
+| `evidence`       | evidence | Selects and runs advisory evidence scenarios on the approved commit                                    | `write-worktree` | Opt-in and optional                  |
+| `pr-description` | agent    | Writes the title and body to `{{RUN_DIR}}/pr.md` without changing the worktree                         | `read-only`      | Required                             |
+| `publish`        | driver   | Pushes the attested branch, then creates or updates and verifies the PR through the configured backend | `publish`        | Required                             |
 
 ### How the phases fit together
 
@@ -399,7 +401,17 @@ Review uses the configured base branch for the cumulative change. From round two
 
 **Clean-tree check.** Before the description and publish phases run, the runner stalls the pipeline if `git status` isn't empty, and reports the offending paths.
 
-**Publish requirements.** Before publishing, the runner requires a clean `HEAD` that matches the SHA of the latest approved review. That approval must be backed by a passing gate that ran over the same SHA before the review. A mismatch or an ungated approval stalls the run. A recorded `repeated-blockers` override is the sole exception: it still requires that same passing gate recorded before the override, and the `pr-description` phase is asked to list the unresolved findings in the PR body. See the [judge guide](judge.md#stall-and-override).
+**Publish requirements.** Before publishing, the runner requires a clean worktree
+at the latest approved review SHA or its recorded scoped evidence commit. A
+passing gate must cover the approved SHA before the review. A recorded
+`repeated-blockers` override also requires a passing gate, and `pr-description`
+is asked to list the unresolved findings in the PR body. See the [judge
+guide](judge.md#stall-and-override).
+
+**Evidence.** Add `evidence` after the review and repair loop and before
+`pr-description` to run project-configured scenarios. The read-only selector
+agent writes the plan, then the driver runs the commands on the host and records
+their advisory outcomes. See [Evidence scenarios](evidence.md).
 
 **Review is observational.** It must not change the worktree or advance `HEAD`. If a review invocation changes a file, the runner stalls that review. If it also creates a commit, the runner invalidates the completed gate over the review's input SHA. Resuming reruns the gate before another review can approve the changed tree.
 
@@ -449,6 +461,10 @@ aloop --name my-spec --resume --from review \
 Running only the gate isn't enough here, because publishing requires the passing gate receipt to come before the approved review.
 
 A descriptor can declare its `kind`, `role`, `inputs`, `outputs`, `postconditions`, retry policy, and repair transition. It can also set an agent `prompt`, `optional`, `verdict`, per-verdict `maxRounds`, gate `commands`, or the `requiresCleanTree` precondition. `inputs` and `outputs` are declarative metadata in the normalized plan. The runner doesn't currently enforce data dependencies from them. `permissions` sets the adapter's permission level and the directories it receives, as described under [Phase permissions](#phase-permissions).
+
+The `evidence` kind declares `evidence-receipt` and `evidence-commit` outputs.
+It can use a selection `prompt` override. The driver's scenario commands use
+the host, and the selector always receives read-only permissions.
 
 A `repair` list, on a verdict phase or repair-enabled gate, holds phase names or inline descriptors. An inline descriptor can add transition-only settings such as `recheck`:
 
@@ -623,13 +639,15 @@ At run time the preset activates the packaged prompt overrides without copying t
 
 With worktrees enabled, runs with distinct names can run in parallel in the same repository. Each run gets its own worktree and branch off `baseBranch`. During artifact-only phases, changes to other runs' branches generate warnings and execution continues. A failed run leaves your checkout untouched.
 
+With `--no-worktree` or `worktrees: false`, a new run requires a clean checkout. It switches to the run branch in the current checkout, creating it from the resolved base branch if needed, and leaves that branch checked out. Git ignore rules apply to the clean-checkout check. A dry run previews the switch. On resume, aloop reuses the saved run branch. A dirty checkout that is already on the run branch resumes without the clean-checkout check, so interrupted work can continue. Otherwise, if aloop needs to switch back to the run branch, the checkout must be clean. Setup commands don't run in this mode, because aloop doesn't create a worktree. Writer agents still receive the repository's `.git` directory as an explicit writable directory, because some agent sandboxes (Codex `workspace-write`) otherwise keep it read-only and `git commit` fails. In either mode, before invoking an agent, aloop verifies that the checkout is on the run branch and stalls with a clear reason if it has changed.
+
 `--base-branch <branch>` overrides `baseBranch` for one run. The resolved base is saved in `state.json`, so `--resume` stays on the branch the run started from. Passing a different base while resuming fails.
 
 Logs, verdicts, `state.json`, `manifest.json`, and `snapshot.json` live in `.loop/runs/<slug>/` in the main repository. That's outside the worktree, so they survive its removal. Add `.loop/runs/` to `.gitignore`. See [Run state and recovery](run-state.md) for the on-disk artefacts, locking, schema compatibility, and crash recovery.
 
 `--resume` reads the state cursor, skips phases already recorded complete, and reloads the manifest so evidence from earlier phases stays with the run. If a verdict loop was left incomplete after a saved review round, resume first replays its unfinished repair phases, including any failed or unrun recheck gate. The exception is a repeated-blocker stall resumed with `continue` in effect, which resolves from the cached judgement without replaying repairs (see [judge guide](judge.md#stall-and-override)). Then it starts the next review with that review's SHA as `SINCE_SHA`. The pending repair's verdict comes from `state.json`, not from the round's verdict file. When resume reaches a new review invocation, the runner invalidates that round's old verdict file before calling the reviewer. If the saved round has already reached the cap, it stops without another agent invocation.
 
-Before resuming, the runner checks that the saved worktree still exists and is registered for the saved branch. A worktree moved with `git worktree move` is adopted at its registered location. If it was removed or is no longer registered, the runner fails before planning or running a phase. Restore or re-register it with `git worktree`. It won't carry on in a different checkout.
+Before resuming a linked worktree run, the runner checks that the saved worktree still exists and is registered for the saved branch. A worktree moved with `git worktree move` is adopted at its registered location. If it was removed or is no longer registered, the runner fails before planning or running a phase. Restore or re-register it with `git worktree`. It won't carry on in a different checkout.
 
 ### Run manifest
 
@@ -663,7 +681,8 @@ Every phase action in a real run records an ordered entry in `.loop/runs/<slug>/
 
 Entry conventions:
 
-- `phase`, `kind`, and `role` identify the configured phase. Roles are `agent`, `repair`, `verdict`, `gate`, and `publish`.
+- `phase`, `kind`, and `role` identify the configured phase. Roles are `agent`, `repair`, `verdict`, `gate`, `publish`, `evidence`, `judge`, and `review-override`.
+- Evidence entries (role `evidence`) carry an `evidence` object: the selection plan, one receipt per scenario, the phase `outcome`, whether a scoped evidence commit was made, and any `replacesSha`. Their `evidence-started`, `evidence-scenario-finished`, and `evidence-finished` progress entries drive `aloop watch`. See [Evidence scenarios](evidence.md).
 - `inputSha` and `outputSha` are the worktree `HEAD` before and after the phase. A resume completion recognized from a saved commit baseline uses that baseline as `inputSha` and the current `HEAD` as `outputSha`. Skipped entries use `null` for both. Dry runs create no manifest entries. A stalled precondition can record the same SHA on both sides.
 - `promptHash` is the SHA-256 of the fully rendered prompt. `configHash` is the SHA-256 of the resolved configuration, after stable key ordering and removal of function-valued fields. Both are deterministic.
 - Agent entries with a `promptHash` also include `promptInput`: the template name and body, the exact interpolation variables, and the operator note used. `aloop replay <name>` uses these to recompute `promptHash`. Older entries may lack `promptInput` and are reported as unverifiable.

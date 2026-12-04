@@ -60,6 +60,8 @@ For agent and gate phases, the command keeps its absolute working directory. Hos
 - A gate gets the worktree read-only and the run directory read-write. Each gate command is wrapped separately.
 - `setup` commands, operational subcommands, and the runtime launcher stay on the host.
 
+The `evidence` phase always runs its selector agent and scenario commands on the host. Config loading rejects any explicit phase-level `hermetic` setting on an evidence phase, including `false` and `null`. Run-level hermetic defaults still apply to supported phases. See [Evidence scenarios](evidence.md).
+
 The `publish` phase is owned by the driver and doesn't run inside the container. Its hermetic settings apply an environment allow-list to Git push, remote-SHA verification, and the built-in GitHub (`gh`) or GitLab (`glab`) backend. That's where declared publish credentials get used, without being exposed to agent phases. In-process custom backend objects are rejected when hermetic publish filtering is on, because arbitrary backend code can't be given a reliable credential boundary.
 
 ## Network and credentials

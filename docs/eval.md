@@ -16,7 +16,7 @@ aloop-eval ./eval/spec.mjs --json
 
 The spec is a module that exports a task `corpus` array and a config `matrix` array. Use either a default export (`export default { corpus, matrix }`) or named exports (`export const corpus = [...]; export const matrix = [...];`).
 
-By default the command prints a table with one row per cell, then a summary table with one row per config. With `--json` it prints `{ results, summaries }` instead. `aloop-eval --help` lists the options, and `aloop-eval --version` prints the package version.
+By default the command prints a table with one row per cell, then a summary table with one row per config. With `--json`, stdout holds only the JSON document with `results` and `summaries`. Run progress goes to stderr. `aloop-eval --help` lists the options, and `aloop-eval --version` prints the package version.
 
 ## Spec file
 
@@ -68,10 +68,12 @@ Each config is one point in the matrix:
 - `completed`: whether the run finished without stalling.
 - `escapedDefect`: `null` if the task has no `heldOutCheck` or the run didn't complete. Otherwise `true` if the held-out check fails against the approved worktree even though the run completed, and `false` if it passes.
 - `roundsToConverge`, `cost`, `durationMs`: read from the run's `manifest.json` by the same [`computeRunMetrics`](metrics.md) that `aloop metrics` uses, so the numbers match what a real run reports.
-- `approvedSha`, `runDir`, `snapshotPath`: where to find the run's worktree HEAD and saved artifacts.
+- `approvedSha`, `runDir`, `snapshotPath`: the run branch's HEAD and the run's saved artifacts.
 - `error`: the error message, if the run itself threw.
 
 A repo's `.loop/` run-state directory and the generated config would show up as untracked changes and trip the clean-tree check in implement and review. The harness appends both to the fixture's `.git/info/exclude`, so they stay out of commits and out of the task's own `.gitignore`. A task that supplies its own `loop.config.mjs` in `files` keeps that file, and the generated config is written under a unique hidden name instead.
+
+The generated config sets `worktrees: false`, so the fixture repository is also the run's checkout. The run creates the run branch `feat/<task id>` from `master` (the default `baseBranch` and `branchPrefix`), switches to it, and leaves it checked out. `approvedSha` is that branch's HEAD, and `heldOutCheck` runs in the fixture repository. A `configSource` that sets `worktrees: true` runs the cell in a separate worktree instead.
 
 `runEval({ corpus, matrix })` runs every task against every config and returns the flat list of cells. `summarizeEval(results)` aggregates per config:
 

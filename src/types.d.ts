@@ -1,8 +1,8 @@
 /** Shared static contracts for the ESM implementation. These declarations have no runtime output. */
 
 export type Permission = string;
-export type PhaseKind = 'agent' | 'gate' | 'publish';
-export type PhaseRole = 'verdict' | 'repair';
+export type PhaseKind = 'agent' | 'gate' | 'evidence' | 'publish';
+export type PhaseRole = 'verdict' | 'repair' | 'evidence';
 
 export interface RetryPolicy {
   maxAttempts: number;
@@ -16,6 +16,14 @@ export interface RetryPolicy {
  */
 export type CommandEntry =
   string | { argv: string[] } | { posix?: string; windows?: string; pwsh?: string; cmd?: string };
+
+export interface NormalizedCommand {
+  kind: 'shell' | 'argv';
+  argv?: string[];
+  shellString?: string;
+  display: string;
+  shellHint?: 'pwsh' | 'cmd';
+}
 
 export interface HermeticConfig {
   runtime?: string;
@@ -60,7 +68,12 @@ export interface PublishPhase extends PhaseBase {
   kind: 'publish';
 }
 
-export type PhaseDescriptor = AgentPhase | GatePhase | PublishPhase;
+export interface EvidencePhase extends PhaseBase {
+  kind: 'evidence';
+  prompt: string;
+}
+
+export type PhaseDescriptor = AgentPhase | GatePhase | EvidencePhase | PublishPhase;
 
 export interface Agent {
   /** Named persona; distinct from the adapter option named agent (the whole descriptor). */
@@ -164,6 +177,59 @@ export interface ReviewRouting {
   aggregation: 'unanimous';
 }
 
+export interface EvidenceScenario {
+  description: string;
+  command: NormalizedCommand;
+}
+
+export interface EvidenceConfig {
+  dir: string | null;
+  resources: Record<string, string>;
+  timeoutMs: number;
+  scenarios: Record<string, EvidenceScenario>;
+}
+
+export type EvidenceOutcome = 'passed' | 'failed' | 'blocked' | 'skipped';
+
+export interface EvidenceSummary {
+  scenario: string;
+  startedAt: string;
+  finishedAt: string;
+  commit: string;
+  dirty: false;
+  outcome: EvidenceOutcome;
+  checks: Array<{ name: string; outcome: EvidenceOutcome; detail?: string }>;
+  schemaVersion?: 1;
+  artifacts?: string[];
+  [key: string]: unknown;
+}
+
+export interface EvidencePlan {
+  selected: Array<{ name: string; reason: string }>;
+  skipped: Array<{ name: string; reason: string }>;
+  reason?: string;
+}
+
+export interface EvidenceReceipt {
+  scenario: string;
+  outcome: EvidenceOutcome | 'invalid';
+  valid: boolean;
+  problems: string[];
+  summaryPath: string | null;
+  summaryPaths?: string[];
+  durationMs: number;
+}
+
+export interface EvidenceResult {
+  plan: EvidencePlan | null;
+  receipts: EvidenceReceipt[];
+  committed: boolean;
+  dir: string | null;
+  outcome: 'passed' | 'none-selected' | 'attention' | 'skipped';
+  reason?: string;
+  replacesSha?: string;
+}
+
 export interface Config {
   baseBranch: string;
   branchPrefix: string;
@@ -177,6 +243,7 @@ export interface Config {
   reviewRouting: ReviewRouting | null;
   publish: { backend?: string | object; draft?: boolean };
   gate: CommandEntry[];
+  evidence: EvidenceConfig | null;
   setup: CommandEntry[];
   shell: string | null;
   maxRounds: number;
@@ -228,6 +295,7 @@ export interface ManifestEntry {
   inputSha?: string;
   outputSha?: string;
   approvedSha?: string;
+  evidence?: EvidenceResult;
   runnerCommit?: {
     message: string;
     sha: string;
@@ -315,6 +383,15 @@ export interface Operations {
   recordManifest(ctx: unknown, entry: ManifestEntry): Promise<void>;
   runAgent(phase: AgentPhase, ctx: unknown, variables: Record<string, unknown>): Promise<any>;
   runGate(phase: GatePhase, ctx: unknown): Promise<any>;
+  runEvidence(
+    phase: EvidencePhase,
+    ctx: unknown,
+    variables: Record<string, unknown>,
+    options: {
+      disabled: boolean;
+      rerun: boolean;
+    },
+  ): Promise<{ stalled?: string }>;
   runPublish(phase: PublishPhase, ctx: unknown, values: any): Promise<any>;
   withRetries(phase: PhaseDescriptor, operation: () => Promise<any>, options?: Record<string, unknown>): Promise<any>;
 }

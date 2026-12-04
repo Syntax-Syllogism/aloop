@@ -12,6 +12,7 @@ export const COMMAND_MANUALS = {
       ['loop', 'Usage'],
       ['loop', 'Configuration'],
       ['loop', 'Phases'],
+      ['evidence', 'Running and resuming'],
       ['loop', 'Stopping conditions'],
       ['loop', 'Resuming'],
     ],

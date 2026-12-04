@@ -195,6 +195,7 @@ async function repoFixture({ config = null, phases = null } = {}) {
 };
 `;
   await writeFile(join(root, 'loop.config.mjs'), body);
+  await writeFile(join(root, '.git', 'info', 'exclude'), '/.loop/runs/\n/loop.config.mjs\n');
 
   const wiki = await mkdtemp(join(tmpdir(), 'loop-wiki-'));
   await git(wiki, 'init', '--initial-branch=master');
@@ -215,6 +216,126 @@ async function createBranchWithCommit(root, branch, file, contents) {
   await git(root, 'commit', '-m', `feat: ${branch} work`);
   await git(root, 'checkout', 'master');
 }
+
+test('no-worktree dry run previews the switch and a fresh run branches from the selected base', async (t) => {
+  const { root, workItem } = await repoFixture({ phases: ['gate'] });
+  await createBranchWithCommit(root, 'alternate-base', 'base.txt', 'alternate base');
+  const baseSha = await git(root, 'rev-parse', 'alternate-base');
+  const lines = [];
+  t.mock.method(console, 'log', (line) => lines.push(line));
+  const args = { cwd: root, taskFile: workItem, noWorktree: true, baseBranch: 'alternate-base', yes: true };
+
+  const preview = await runLoop({ args: { ...args, dryRun: true } });
+  assert.ok(lines.includes(`branch    : ${preview.branch} (will switch in place)`));
+  assert.equal(await git(root, 'branch', '--show-current'), 'master');
+  assert.equal(await new GitFacade(root).localBranchExists(preview.branch), false);
+
+  await git(root, 'switch', '--detach', 'master');
+  const summary = await runLoop({ args });
+  assert.equal(summary.stalled, null);
+  assert.equal(summary.worktree, root);
+  assert.equal(await git(root, 'branch', '--show-current'), summary.branch);
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), baseSha);
+  const state = JSON.parse(await readFile(join(summary.runDir, 'state.json'), 'utf8'));
+  assert.equal(state.worktreeCreated, false);
+});
+
+test('no-worktree run preserves existing branch commits and resumes in the saved checkout', async (t) => {
+  const { root, workItem } = await repoFixture({
+    config: "export default { worktrees: false, phases: ['gate'], gate: ['git --version'] };",
+  });
+  const branch = 'feat/ss-demo-feature';
+  await createBranchWithCommit(root, branch, 'existing.txt', 'existing work');
+  const sha = await git(root, 'rev-parse', branch);
+  const args = { cwd: root, taskFile: workItem, yes: true };
+  t.mock.method(console, 'log', () => {});
+
+  const first = await runLoop({ args });
+  assert.equal(first.stalled, null);
+  assert.equal(await git(root, 'branch', '--show-current'), branch);
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), sha);
+
+  await git(root, 'switch', 'master');
+  await writeFile(join(root, 'untracked.txt'), 'preserve me');
+  await assert.rejects(runLoop({ args: { ...args, resume: true } }), /uncommitted changes[\s\S]*untracked\.txt/);
+  assert.equal(await git(root, 'branch', '--show-current'), 'master');
+  assert.equal(await readFile(join(root, 'untracked.txt'), 'utf8'), 'preserve me');
+  await unlink(join(root, 'untracked.txt'));
+
+  const resumed = await runLoop({ args: { ...args, resume: true, from: 'gate' } });
+  assert.equal(resumed.stalled, null);
+  assert.equal(await git(root, 'branch', '--show-current'), branch);
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), sha);
+
+  await writeFile(join(root, 'untracked.txt'), 'interrupted work');
+  assert.equal((await runLoop({ args: { ...args, resume: true } })).stalled, null);
+  assert.equal(await readFile(join(root, 'untracked.txt'), 'utf8'), 'interrupted work');
+  await unlink(join(root, 'untracked.txt'));
+
+  await git(root, 'switch', 'master');
+  await git(root, 'branch', '-D', branch);
+  await assert.rejects(
+    runLoop({ args: { ...args, resume: true } }),
+    /Run branch "feat\/ss-demo-feature" no longer exists/,
+  );
+  assert.equal(await new GitFacade(root).localBranchExists(branch), false);
+});
+
+test('fresh no-worktree run reports every dirty path and honors Git excludes', async () => {
+  const { root, workItem } = await repoFixture({ phases: ['gate'] });
+  await mkdir(join(root, 'new'));
+  await writeFile(join(root, 'README.md'), 'modified');
+  await writeFile(join(root, 'new', 'file.txt'), 'untracked');
+  const gitFacade = new GitFacade(root);
+  const dirty = await gitFacade.status(['--untracked-files=all']);
+
+  await assert.rejects(runLoop({ args: { cwd: root, taskFile: workItem, noWorktree: true, yes: true } }), (error) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /needs a clean checkout/);
+    assert.ok(error.message.includes(dirty));
+    assert.match(error.message, /Commit or stash them, or run with worktrees/);
+    assert.doesNotMatch(error.message, /loop\.config\.mjs|\.loop\/runs/);
+    return true;
+  });
+  assert.equal(await gitFacade.currentBranch(), 'master');
+  assert.equal(await gitFacade.localBranchExists('feat/ss-demo-feature'), false);
+  assert.equal(await gitFacade.status(['--untracked-files=all']), dirty);
+  await assert.rejects(readdir(join(root, '.loop', 'runs')), { code: 'ENOENT' });
+});
+
+test('no-worktree run stalls before the next agent if the checkout moves', async (t) => {
+  const { root, workItem } = await repoFixture({
+    config: `export default {
+      worktrees: false,
+      phases: [
+        { name: 'first', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'] },
+        'implement',
+      ],
+      engines: { default: 'fake', first: { model: 'switcher' } },
+      adapters: { fake: { command({ agent }) {
+        if (agent.model !== 'switcher') throw new Error('second agent must not be invoked');
+        return { command: 'git', args: ['switch', 'master'] };
+      } } },
+    };`,
+  });
+  const originalExitCode = process.exitCode;
+  t.after(() => {
+    process.exitCode = originalExitCode;
+  });
+  t.mock.method(console, 'log', () => {});
+  const summary = await runLoop({ args: { cwd: root, taskFile: workItem, yes: true } });
+  assert.deepEqual(
+    summary.phases.map((phase) => phase.name),
+    ['first'],
+  );
+  assert.deepEqual(summary.stalled, {
+    phase: 'implement',
+    reason:
+      'checkout is on "master", not the run branch "feat/ss-demo-feature"; switch back with git switch feat/ss-demo-feature and resume.',
+  });
+  const manifest = JSON.parse(await readFile(join(summary.runDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.phases.at(-1).engineInvoked, false);
+});
 
 test('publish pushes an attested SHA and verifies a created pull request', async () => {
   const runDir = await mkdtemp(join(tmpdir(), 'loop-publish-'));
@@ -640,6 +761,7 @@ if (prompt.includes('## Blocking findings')) {
         };`,
       });
       await writeFile(join(root, '.gitignore'), '.loop/\n');
+      await git(root, 'add', '-f', 'loop.config.mjs');
       await git(root, 'add', '.');
       await git(root, 'commit', '-m', 'test: configure risk routing');
       await git(root, 'switch', '-c', 'feat/ss-demo-feature');
@@ -749,7 +871,7 @@ if (prompt.includes('## Blocking findings')) {
   };`,
   });
   await writeFile(join(root, '.gitignore'), '.loop/\n');
-  await git(root, 'add', 'loop.config.mjs');
+  await git(root, 'add', '-f', 'loop.config.mjs');
   await git(root, 'add', '.gitignore');
   await git(root, 'commit', '-m', 'test: configure review roles');
   const original = console.log;
@@ -1802,6 +1924,7 @@ test('default prompts render cleanly for every task input mode', async () => {
     'review-tests',
     'address',
     'docs',
+    'evidence',
     'pr-description',
   ];
   const taskModes = [
@@ -1824,6 +1947,12 @@ test('default prompts render cleanly for every task input mode', async () => {
       REMOTE: 'origin',
       GATE_COMMANDS: 'npm test',
       UNRESOLVED_FINDINGS: '(none)',
+      EVIDENCE_SUMMARY: '(none)',
+      EVIDENCE_TASK: task ?? '',
+      EVIDENCE_GUIDANCE: '(none)',
+      EVIDENCE_CATALOG: '[]',
+      EVIDENCE_DIFF_STAT: '',
+      EVIDENCE_DIFF: '',
       ROUND: 1,
       MAX_ROUNDS: 3,
       VERDICT_FILE: '/repo/.loop/runs/example/verdict-round-1.json',
@@ -1847,6 +1976,7 @@ test('default prompts contain no work-item-specific references', async () => {
   assert.deepEqual(promptFiles.sort(), [
     'address.md',
     'docs.md',
+    'evidence.md',
     'fix-gate.md',
     'implement.md',
     'pr-description.md',
@@ -3027,6 +3157,7 @@ test('parseLoopArgs validates task options and numeric bounds', () => {
     phases: undefined,
     maxRounds: undefined,
     noJudge: undefined,
+    noEvidence: undefined,
     onRepeat: undefined,
     from: undefined,
     resume: undefined,
@@ -3066,6 +3197,7 @@ test('parseLoopArgs validates task options and numeric bounds', () => {
     phases: undefined,
     maxRounds: undefined,
     noJudge: undefined,
+    noEvidence: undefined,
     onRepeat: undefined,
     from: undefined,
     resume: undefined,
@@ -6553,8 +6685,14 @@ test('a supplied resume config is snapshot in run state', async () => {
     suppliedConfig,
     "export default { gate: ['true'], phases: ['gate'], maxRounds: 7, worktrees: false };\n",
   );
+  const branch = 'feat/ss-demo-feature';
+  await git(root, 'branch', branch);
   const state = await openFixtureState(join(root, '.loop/runs'), 'ss-demo-feature', {});
-  await state.record({ agentSettings: { implement: { name: 'agy', model: 'saved-model', effort: 'low' } } });
+  await state.record({
+    branch,
+    worktree: root,
+    agentSettings: { implement: { name: 'agy', model: 'saved-model', effort: 'low' } },
+  });
 
   await runLoop({ args: { taskFile: workItem, cwd: root, resume: true, config: suppliedConfig, yes: true } });
 
@@ -7247,6 +7385,36 @@ test('a writer adapter receives linked-worktree Git metadata', async () => {
     addDirs.includes(gitCommonDir),
     `expected writer adapter args to include linked-worktree Git metadata ${gitCommonDir}`,
   );
+  assert.equal(addDirs.filter((dir) => dir === gitCommonDir).length, 1);
+});
+
+test('a writer adapter receives the in-checkout Git dir in no-worktree mode', async (t) => {
+  const capturedAddDirs = join(await mkdtemp(join(tmpdir(), 'loop-capture-')), 'add-dirs.json');
+  const captureScript = `require('node:fs').writeFileSync(${JSON.stringify(capturedAddDirs)}, process.argv[1]);`;
+  const { root, workItem } = await repoFixture({
+    config: `export default {
+  worktrees: false,
+  adapters: {
+    capture: {
+      command({ addDirs }) {
+        return { command: process.execPath, args: ['-e', ${JSON.stringify(captureScript)}, JSON.stringify(addDirs)] };
+      },
+    },
+  },
+  engines: { default: 'capture' },
+  phases: [{ name: 'capture', kind: 'agent', prompt: 'docs', permissions: ['write-worktree'], postconditions: [] }],
+};
+`,
+  });
+  t.mock.method(console, 'log', () => {});
+
+  const summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
+  const addDirs = JSON.parse(await readFile(capturedAddDirs, 'utf8'));
+  const gitCommonDir = resolve(root, await git(root, 'rev-parse', '--git-common-dir'));
+
+  assert.equal(summary.worktree, root);
+  assert.equal(addDirs.filter((dir) => dir === gitCommonDir).length, 1);
+  assert.equal(addDirs[0], root);
 });
 
 test('name-only mode runs with empty TASK and TASK_FILE', async () => {
@@ -8128,6 +8296,7 @@ execFileSync('git', ['update-ref', '-d', 'refs/heads/feat/ss-demo-feature'], { c
 `);
   const { summary } = await captureTerminal(() => runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }));
   assert.match(summary.stalled.reason, /changed repository refs: refs\/heads\/feat\/ss-demo-feature/);
+  assert.doesNotMatch(summary.stalled.reason, /advanced HEAD|null/);
 });
 
 test('parallel runs in one repository review and publish while another run commits', async () => {

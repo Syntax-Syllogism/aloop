@@ -46,7 +46,7 @@ export async function codePhasePostcondition(phase, ctx, { hasFindings = true, h
   return `${phase.name} produced no fix commit and no rebuttal recorded. Commit the fix or record a rebuttal. Check ${logPath}.`;
 }
 
-function latestApprovedReview(state) {
+export function latestApprovedReview(state) {
   const index = state.manifest.entries.findLastIndex(
     (entry) => ['verdict', 'review-override', 'review-routing'].includes(entry.role) && entry.status !== 'skipped',
   );
@@ -66,6 +66,19 @@ function latestApprovedReview(state) {
   return { index, sha: entry.verdict.sha, overridden: false };
 }
 
+export function recordedEvidenceCommit(state, approved, currentSha) {
+  const index = state.manifest.entries.findLastIndex((entry) => entry.role === 'evidence' && entry.evidence);
+  const entry = state.manifest.entries[index];
+  return index > approved.index &&
+    entry.status === 'completed' &&
+    entry.inputSha === approved.sha &&
+    entry.outputSha === currentSha &&
+    entry.evidence.committed === true
+    ? entry
+    : null;
+}
+
+/** @returns {{approvedSha: string | null, currentSha: string, reason?: string, overridden?: boolean, evidenceCommit?: boolean} | null} */
 export function publishingAttestation(state, currentSha) {
   const approved = latestApprovedReview(state);
   if (!approved)
@@ -74,7 +87,8 @@ export function publishingAttestation(state, currentSha) {
       currentSha,
       reason: `current HEAD ${currentSha} has no completed approval from a review phase`,
     };
-  if (approved.sha !== currentSha)
+  const evidenceCommit = approved.sha !== currentSha && recordedEvidenceCommit(state, approved, currentSha);
+  if (approved.sha !== currentSha && !evidenceCommit)
     return {
       approvedSha: approved.sha,
       currentSha,
@@ -87,8 +101,17 @@ export function publishingAttestation(state, currentSha) {
     return {
       approvedSha: approved.sha,
       currentSha,
-      reason: `current HEAD matches approved review SHA ${approved.sha}, but no passing gate receipt for that SHA was recorded before the review`,
+      reason: evidenceCommit
+        ? `no passing gate receipt for approved review SHA ${approved.sha} was recorded before the review`
+        : `current HEAD matches approved review SHA ${approved.sha}, but no passing gate receipt for that SHA was recorded before the review`,
     };
   }
-  return approved.overridden ? { approvedSha: approved.sha, currentSha, overridden: true } : null;
+  return approved.overridden || evidenceCommit
+    ? {
+        approvedSha: approved.sha,
+        currentSha,
+        ...(approved.overridden ? { overridden: true } : {}),
+        ...(evidenceCommit ? { evidenceCommit: true } : {}),
+      }
+    : null;
 }

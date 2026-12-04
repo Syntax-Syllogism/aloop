@@ -15,6 +15,8 @@ Installed CLI users can browse these guides with `aloop help -g` or print a guid
 - [Hermetic phase execution](hermetic.md): run phases in containers, with network allow-lists, environment forwarding, and publish secrets.
 - [Architecture and module boundaries](architecture.md): how the driver is put together, for contributors.
 - [Publishing](publishing.md): write the PR description, and what the driver guarantees when it pushes and creates the PR.
+- [Evidence scenarios](evidence.md): run project commands against the reviewed commit and surface their results.
+- [Scripted CLI evidence](self-evidence.md): exercise aloop end to end using local Git fixtures.
 - [Cost and quality metrics](metrics.md): usage, duration, convergence, stalls, and reviewer measurements for saved runs.
 - [Operational run commands](operations.md): list, inspect, watch, replay, cancel, clean up, and diagnose runs, and run local quality checks.
 - [Repeated-blocker judge](judge.md): the optional decision model that stops a review loop when blockers repeat, with its protocols, defaults, recipes, and overrides.

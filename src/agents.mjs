@@ -10,7 +10,7 @@ import { parse as parseToml } from 'smol-toml';
 export function agentPhases(config) {
   return config.resolvedPhases
     .flatMap((phase) => [phase, ...(phase.reviewers ?? []), ...(phase.repair ?? [])])
-    .filter((phase) => phase.kind === 'agent');
+    .filter((phase) => phase.kind === 'agent' || phase.kind === 'evidence');
 }
 
 /** Read only the diagnostic fields, not arbitrary YAML or vendor configuration. */

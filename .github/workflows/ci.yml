@@ -42,7 +42,7 @@ jobs:
       - name: Test native Windows platform suite
         if: runner.os == 'Windows'
         shell: bash
-        run: npm test -- test/platform.test.mjs test/operations.test.mjs
+        run: node --test test/platform.test.mjs test/operations.test.mjs
 
   windows-native:
     name: Windows (native PowerShell, no sh)
@@ -87,10 +87,10 @@ jobs:
         run: npm ci
 
       - name: Test native Windows platform suite
-        run: npm test -- test/platform.test.mjs
+        run: node --test test/platform.test.mjs
 
       - name: Test structured/per-platform gate and setup commands
-        run: npm test -- --test-name-pattern="normalizeCommandEntry|normalizeCommandList|gate commands accept argv entries|gate commands accept per-platform entries|setup commands accept argv entries|loadConfig fails fast on a posix-only gate command|loadConfig accepts argv and per-platform gate commands" test/loop.test.mjs
+        run: node --test --test-name-pattern="normalizeCommandEntry|normalizeCommandList|gate commands accept argv entries|gate commands accept per-platform entries|setup commands accept argv entries|loadConfig fails fast on a posix-only gate command|loadConfig accepts argv and per-platform gate commands" test/loop.test.mjs
 
   public-tree:
     name: Public release tree

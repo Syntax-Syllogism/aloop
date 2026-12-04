@@ -45,20 +45,23 @@ aloop watch --initial --repo .
 
 - Positional run names limit events to matching run slugs.
 - `--repo` can be repeated and defaults to the current directory. `--config` applies to each repository.
-- `--only status` hides phase-only and `decision` events.
+- `--only status` hides phase-only, `decision`, and evidence events.
 - `--initial` writes a `snapshot` event for every run found on the first poll. Snapshots don't end `--once` or reset its idle timeout.
 
 Every line has a `type` and a UTC `at` timestamp:
 
-| Type       | Meaning                                                | `from` / `to`             |
-| ---------- | ------------------------------------------------------ | ------------------------- |
-| `snapshot` | An existing run, included by `--initial`               | `null`                    |
-| `appeared` | A run first seen after startup                         | `null`                    |
-| `removed`  | A previously seen run disappeared                      | `null`                    |
-| `status`   | Derived status changed. Carries the latest phase.      | Previous / current status |
-| `phase`    | A new phase or sub-phase started with no status change | Previous / current phase  |
-| `decision` | A repeated-blocker judge decision or review override   | `null`                    |
-| `timeout`  | The idle timeout elapsed                               | Not applicable            |
+| Type                         | Meaning                                                | `from` / `to`             |
+| ---------------------------- | ------------------------------------------------------ | ------------------------- |
+| `snapshot`                   | An existing run, included by `--initial`               | `null`                    |
+| `appeared`                   | A run first seen after startup                         | `null`                    |
+| `removed`                    | A previously seen run disappeared                      | `null`                    |
+| `status`                     | Derived status changed. Carries the latest phase.      | Previous / current status |
+| `phase`                      | A new phase or sub-phase started with no status change | Previous / current phase  |
+| `decision`                   | A repeated-blocker judge decision or review override   | `null`                    |
+| `evidence-started`           | The evidence phase began                               | `null`                    |
+| `evidence-scenario-finished` | A selected scenario produced a receipt                 | `null`                    |
+| `evidence-finished`          | The phase recorded its overall evidence result         | `null`                    |
+| `timeout`                    | The idle timeout elapsed                               | Not applicable            |
 
 Run events include `repo`, `name`, `status`, `currentPhase`, `phaseStartedAt`, `verdict`, `gateStatus`, `branch`, `prUrl`, and `runDir`. A stalled run includes only its phase and a reason cut to 300 characters. A timeout line includes `idleMs`.
 
@@ -66,6 +69,9 @@ Details worth knowing:
 
 - If status and phase both change in one poll, you get a single `status` event.
 - A `decision` event adds `decision` with `phase`, `round`, `outcome` (`repeated`, `not-repeated`, `skipped`, `failed-closed`, or `review-override`), and `message`, the same one-line summary the run log prints. Each recorded decision is reported once, after any `status` or `phase` event from the same poll. See [Repeated-blocker judge](judge.md#observability).
+- Evidence events add `approvedSha`. A scenario event includes `receipt` and
+  the final event includes `evidence`. The events are read from the saved
+  manifest even if the phase finishes between polls. See [Evidence scenarios](evidence.md).
 - Reviewers and repair phases appear under their own names, including moves back to review or gate on later attempts.
 - A phase that starts and finishes between polls may be missed. A change to `phaseStartedAt` alone emits nothing.
 - Runs created before phase entries were recorded report the last non-skipped manifest phase (completed or stalled), with a null `phaseStartedAt`.

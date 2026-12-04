@@ -42,7 +42,7 @@ The user-facing rules and failure behavior live in the [loop guide](loop.md#phas
 
 `pipeline.mjs` picks at most one alternate renderer per run (quiet wins over the TUI) and stops it before the final `report`, which is always plain text.
 
-`src/worktree.mjs` plans and creates worktrees and validates them on resume. It checks a saved worktree through Git instead of quietly substituting another checkout. See [Run state and recovery](run-state.md).
+`src/worktree.mjs` plans and creates worktrees and validates them on resume. It checks a saved worktree through Git instead of quietly substituting another checkout. With `worktrees: false` it instead checks out the run branch in the current checkout: it refuses a dirty checkout on a fresh start, and resumes or switches back to the run branch only when that is safe. See [Isolation and state](loop.md#isolation-and-state) and [Run state and recovery](run-state.md).
 
 ## Static contracts
 
@@ -64,6 +64,7 @@ These modules support the orchestration layer:
 - `src/operational-context.mjs`: resolves the repository root and runs directory for operator commands. It loads configuration with `loadConfig` when validation is requested, and otherwise uses a lenient loader that falls back to defaults only when no config file exists.
 - `src/operations.mjs` exports the operator commands. `src/run-read.mjs` supplies the lock-aware read model for both API and CLI callers. `src/run-control.mjs` handles cancellation, `src/run-clean.mjs` handles retention and cleanup, and `src/operational-setup.mjs` owns `init` and `doctor`. `src/run-lock.mjs` shares lock reading and liveness with `state.mjs`. See [Operational run commands](operations.md).
 - `src/publish.mjs`: the publish use case, the GitHub backend, and backend resolution. `src/backends/gitlab.mjs` holds the bundled GitLab backend and `glab` transport. See [Publishing](publishing.md).
+- `src/evidence.mjs`: the evidence phase's pure and host-side helpers: plan normalization, scenario execution and receipts, summary-manifest validation, and the scoped evidence commit. `pipeline.mjs` (`runEvidence`) drives it. See [Evidence scenarios](evidence.md).
 - `src/prompts.mjs`: prompts
 - `src/state.mjs`: durable state
 - `src/review-routing.mjs`: `reviewRouting` normalization and the per-round risk assessment (file count, changed lines, binary changes, sensitive globs) that selects the reviewer tier. See [Risk-based review routing](loop.md#risk-based-review-routing).
@@ -79,4 +80,5 @@ Before you change a contract that users can see, read the matching guide:
 - [Hermetic phase execution](hermetic.md): runtime wrapping, mounts, network policy, environment forwarding, snapshots.
 - [Run state and recovery](run-state.md): state, locking, resuming.
 - [Publishing](publishing.md): PR description and publish guarantees.
+- [Evidence scenarios](evidence.md): scenario configuration, the summary-manifest contract, and the environment passed to scenario commands.
 - [Operational run commands](operations.md) and [Cost and quality metrics](metrics.md): tools that read saved runs.

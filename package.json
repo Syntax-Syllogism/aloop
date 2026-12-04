@@ -1,6 +1,6 @@
 {
   "name": "@syntax-syllogism/aloop",
-  "version": "0.13.4",
+  "version": "0.14.0",
   "description": "Syntax & Syllogism agentic loop runner.",
   "type": "module",
   "exports": {
@@ -51,7 +51,8 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "e2e": "node test/e2e/run.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "prepare": "husky"
   },

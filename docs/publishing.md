@@ -26,14 +26,21 @@ The description phase must not commit, push, or call a pull-request service. Cha
 Before the driver changes a remote, it requires:
 
 - a clean worktree;
-- a current `HEAD` that matches the latest approved review SHA. In a multi-reviewer round, that approval is the aggregate verdict; an incomplete reviewer group doesn't count;
+- a current `HEAD` at the latest approved review SHA or the single scoped commit
+  recorded by the [evidence phase](evidence.md). In a multi-reviewer round, the
+  approval comes from the completed aggregate verdict;
 - a passing gate receipt for that same SHA, dated before the approval.
 
 A recorded `repeated-blockers` override from the [repeated-blocker judge](judge.md#stall-and-override) can stand in for the approval. The gate receipt is still required, and the run logs that it is publishing with unresolved review findings.
 
-Then it runs the backend precheck, pushes with upstream tracking and no force, and reads the remote branch SHA. If that SHA differs from the approved one, the run stalls before any PR is created or updated. Otherwise the driver looks up the branch's existing PR, updates it or creates one, and looks it up once more.
+Then it runs the backend precheck, pushes with upstream tracking, and reads the
+remote branch SHA. If that SHA differs from the attested local head, the run
+stalls before any PR is created or updated. Rerunning the evidence phase can
+replace a previous evidence commit using a Git lease pinned to the recorded
+replacement SHA. The driver adds the recorded Evidence section to the body,
+updates or creates the branch's PR, and looks it up once more.
 
-The final PR must report the configured base branch, the approved head SHA, the draft state, a URL, and a numeric PR number. A missing or mismatched value stalls the run. A stalled publish phase stays incomplete, so `--resume` retries it with the existing run artifacts and commits intact.
+The final PR must report the configured base branch, the attested head SHA, the draft state, a URL, and a numeric PR number. A missing or mismatched value stalls the run. A stalled publish phase stays incomplete, so `--resume` retries it with the existing run artifacts and commits intact.
 
 ## GitHub backend
 

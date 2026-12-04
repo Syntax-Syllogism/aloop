@@ -73,7 +73,7 @@ current checkout is used and these checks are skipped. Inline lookup reads the a
 
 ## File writes
 
-Review, address, docs and PR-description phases must write artifacts. A native Claude or agy
+Review, address, docs, evidence (selection plan) and PR-description phases must write artifacts. A native Claude or agy
 agent restricted to read tools cannot write its verdict; the existing missing-verdict check
 can stall the run. Include Write, Edit or a shell tool as appropriate. Gemini's main session
 writes artifacts after the subagent returns, so its subagent can be read-only.

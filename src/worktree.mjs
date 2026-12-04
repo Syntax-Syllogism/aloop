@@ -9,10 +9,32 @@ async function directoryExists(path) {
   }
 }
 
-export async function resumedWorktree(git, repoRoot, branch, savedPath) {
+export async function assertCleanCheckout(git, repoRoot) {
+  const dirty = await git.status(['--untracked-files=all']);
+  if (dirty) {
+    throw new Error(
+      `--no-worktree needs a clean checkout; uncommitted changes in ${repoRoot}:\n${dirty}\nCommit or stash them, or run with worktrees.`,
+    );
+  }
+}
+
+async function ensureRunBranch(git, repoRoot, branch, { resume = false, base = undefined } = {}) {
+  const current = await git.currentBranchOrNull();
+  if (resume && current === branch && (await git.localBranchExists(branch))) return false;
+  await assertCleanCheckout(git, repoRoot);
+  const exists = await git.localBranchExists(branch);
+  if (resume && !exists) throw new Error(`Run branch "${branch}" no longer exists.`);
+  if (current !== branch || !exists) await git.switchBranch(branch, { create: !exists, base });
+  return !exists;
+}
+
+export async function resumedWorktree(git, repoRoot, branch, savedPath, { dryRun = false } = {}) {
   if (!savedPath) return null;
   if (resolve(savedPath) === resolve(repoRoot)) {
-    if (await directoryExists(savedPath)) return savedPath;
+    if (await directoryExists(savedPath)) {
+      if (!dryRun) await ensureRunBranch(git, repoRoot, branch, { resume: true });
+      return savedPath;
+    }
   } else {
     const registeredPath = await git.worktreePath(branch);
     if (registeredPath && (await directoryExists(registeredPath))) return registeredPath;
@@ -32,7 +54,11 @@ export async function planWorktree(git, config, slug, branch, repoRoot) {
   return { worktree: join(root, slug), willCreate: true };
 }
 
-export async function setupWorktree(git, config, slug, branch, repoRoot, baseBranch) {
+export async function setupWorktree(git, config, slug, branch, repoRoot, baseBranch, { resume = false } = {}) {
+  if (!config.worktrees) {
+    const created = await ensureRunBranch(git, repoRoot, branch, { resume, base: baseBranch });
+    return { worktree: repoRoot, created, worktreeCreated: false };
+  }
   const plan = await planWorktree(git, config, slug, branch, repoRoot);
   if (!plan.willCreate) return { worktree: plan.worktree, created: false, worktreeCreated: false };
   await mkdir(dirname(plan.worktree), { recursive: true });

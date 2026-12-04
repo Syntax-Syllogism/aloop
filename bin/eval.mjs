@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { isMainEntrypoint } from '../src/entrypoint.mjs';
 import { readPackageVersion } from '../src/version.mjs';
 import { formatEvalSummaryTable, formatEvalTable, runEval, summarizeEval } from '../src/eval.mjs';
+import { withProgressOutput } from '../src/reporter.mjs';
 
 export function usage() {
   return [
@@ -47,7 +48,9 @@ export async function runEvalCli(argv, { cwd = process.cwd(), output = console }
   if (!Array.isArray(corpus) || !Array.isArray(matrix)) {
     throw new Error(`${specPath} must export a task \`corpus\` array and a config \`matrix\` array.`);
   }
-  const results = await runEval({ corpus, matrix });
+  const results = values.json
+    ? await withProgressOutput(process.stderr, () => runEval({ corpus, matrix }))
+    : await runEval({ corpus, matrix });
   const summaries = summarizeEval(results);
   if (values.json) {
     output.log(JSON.stringify({ results, summaries }, null, 2));

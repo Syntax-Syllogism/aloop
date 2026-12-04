@@ -6,8 +6,15 @@
 import { stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { formatCommands } from './config.mjs';
+import { evidenceMarkdown, latestEvidence } from './evidence.mjs';
 import { describeJudgeEntry, judgeBlockers, readResponse } from './judge.mjs';
-import { codePhasePostcondition, hasPostcondition, phaseIsSkippable, publishingAttestation } from './policy.mjs';
+import {
+  codePhasePostcondition,
+  hasPostcondition,
+  latestApprovedReview,
+  phaseIsSkippable,
+  publishingAttestation,
+} from './policy.mjs';
 import { banner, confirm, log } from './reporter.mjs';
 import { assessReviewRisk } from './review-routing.mjs';
 import { APPROVED, CHANGES_REQUESTED, aggregateVerdicts, formatFindings, readVerdict } from './verdict.mjs';
@@ -788,6 +795,7 @@ export async function runPhases({
     recordBudgetStall,
     recordManifest,
     runAgent,
+    runEvidence,
     runGate,
     runPublish,
     withRetries,
@@ -813,7 +821,11 @@ export async function runPhases({
   }
   for (const [phaseIndex, phase] of phasesToRun.entries()) {
     const isFinalPhase = phaseIndex === phasesToRun.length - 1;
-    const forcedFromPhase = args.resume && args.from === phase.name;
+    const retryDisabledEvidence =
+      phase.kind === 'evidence' &&
+      !args.noEvidence &&
+      latestEvidence(state.manifest.entries)?.reason === 'disabled-by-flag';
+    const forcedFromPhase = args.resume && (args.from === phase.name || retryDisabledEvidence);
     if (args.resume && state.data.phases?.[phase.name]?.budgetExhausted && !forcedFromPhase) {
       const budget = budgetStatus(ctx);
       if (budget) {
@@ -837,7 +849,7 @@ export async function runPhases({
         break;
       }
     }
-    if (!args.yes && !args.dryRun) {
+    if (!args.yes && !args.dryRun && !(phase.kind === 'evidence' && args.noEvidence)) {
       let refusedRequiredSkip = false;
       let skipPhase = false;
       while (true) {
@@ -870,7 +882,28 @@ export async function runPhases({
     }
     await state.enterPhase(phase.name);
     if (!phase.verdict) banner(phase.name);
-    if (phase.requiresCleanTree && !ctx.dryRun) {
+    if (phase.kind === 'evidence') {
+      if (ctx.dryRun) {
+        log(`  ${args.noEvidence ? 'would skip (disabled-by-flag)' : 'agent will select scenarios at run time'}`);
+        for (const [name, { description }] of Object.entries(config.evidence.scenarios)) {
+          log(`  ${name}: ${description}`);
+        }
+        continue;
+      }
+      const { stalled } = await runEvidence(phase, ctx, variables, {
+        disabled: Boolean(args.noEvidence),
+        rerun: forcedFromPhase,
+      });
+      if (stalled) {
+        summary.stalled = { phase: phase.name, reason: stalled };
+        break;
+      }
+      await state.markComplete(phase.name);
+      summary.phases.push({ name: phase.name, ok: true });
+      continue;
+    }
+    let attestation;
+    if ((phase.requiresCleanTree || phase.kind === 'publish') && !ctx.dryRun) {
       const pending = await ctx.git.status();
       if (pending) {
         log('  worktree is not clean; refusing to run this phase over uncommitted changes.');
@@ -885,8 +918,8 @@ export async function runPhases({
       }
       if (phase.kind === 'publish') {
         const currentSha = await ctx.git.revParse();
-        const attestation = publishingAttestation(state, currentSha);
-        if (attestation && !attestation.overridden) {
+        attestation = publishingAttestation(state, currentSha);
+        if (attestation?.reason) {
           log(`  ${attestation.reason}; refusing to publish.`);
           await recordManifest(
             ctx,
@@ -904,6 +937,9 @@ export async function runPhases({
           };
           break;
         }
+        if (attestation?.evidenceCommit) {
+          log(`  publishing approved SHA ${attestation.approvedSha} plus evidence commit ${currentSha}`);
+        }
         if (attestation?.overridden) log('  publishing with unresolved review findings (override: repeated-blockers)');
       }
     }
@@ -914,10 +950,11 @@ export async function runPhases({
         );
         continue;
       }
-      const approvedSha = await ctx.git.revParse();
+      const expectedSha = await ctx.git.revParse();
+      const approvedSha = attestation?.approvedSha ?? expectedSha;
       const result = await withRetries(
         phase,
-        () => runPublish(phase, ctx, { remote, branch, base: baseBranch, approvedSha }),
+        () => runPublish(phase, ctx, { remote, branch, base: baseBranch, approvedSha, expectedSha }),
         { failed: (attempt) => !attempt.ok },
       );
       await recordManifest(ctx, result.manifest);
@@ -1041,7 +1078,15 @@ export async function runPhases({
         continue;
       }
     }
-    const result = await withRetries(phase, () => runAgent(phase, ctx, variables));
+    const agentVariables =
+      phase.prompt === 'pr-description' || hasPostcondition(phase, 'pr-description-valid')
+        ? {
+            ...variables,
+            EVIDENCE_SUMMARY:
+              evidenceMarkdown(latestEvidence(state.manifest.entries, latestApprovedReview(state)?.sha)) || '(none)',
+          }
+        : variables;
+    const result = await withRetries(phase, () => runAgent(phase, ctx, agentVariables));
     const stalledReason = result.repositoryChange || (await codePhasePostcondition(phase, ctx, { headBefore }));
     if (stalledReason) {
       log(`  ${stalledReason}`);

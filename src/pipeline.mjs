@@ -3,7 +3,8 @@
 /** @typedef {import('./types.js').Summary} Summary */
 /** @typedef {import('./types.js').Engine} Engine */
 
-import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import packageJson from '../package.json' with { type: 'json' };
@@ -15,9 +16,18 @@ import {
   resolvePhaseAgent,
   validateAgent,
 } from './adapters.mjs';
-import { agentDiagnostic, diagnoseAgents, inlineAgentPrompt, resolveAgentDefinition } from './agents.mjs';
+import { agentDiagnostic, agentPhases, diagnoseAgents, inlineAgentPrompt, resolveAgentDefinition } from './agents.mjs';
 import { resolveShell, runCommand } from './command.mjs';
 import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList } from './config.mjs';
+import {
+  cleanupEvidenceDirectory,
+  evidenceMarkdown,
+  evidenceWorktreePaths,
+  executeEvidence,
+  inspectEvidenceCommit,
+  latestEvidence,
+  normalizeEvidencePlan,
+} from './evidence.mjs';
 import { classifyRefChanges, GitFacade } from './git.mjs';
 import {
   hermeticEnvironment,
@@ -28,6 +38,7 @@ import {
 } from './hermetic.mjs';
 import { canonicalizeConfig, hashConfig, hashText } from './manifest.mjs';
 import { computeRunMetrics } from './metrics.mjs';
+import { latestApprovedReview, recordedEvidenceCommit } from './policy.mjs';
 import { publish } from './publish.mjs';
 import { renderPrompt, resolvePresetPromptDir, withOperatorNote } from './prompts.mjs';
 import {
@@ -37,6 +48,7 @@ import {
   log,
   openTerminalInput,
   report,
+  getProgressOutput,
   resetRenderer,
   setRenderer,
   writeOutput,
@@ -46,7 +58,7 @@ import { runPhases } from './runner.mjs';
 import { createQuietRenderer, resolveQuiet } from './quiet.mjs';
 import { createTuiRenderer, tuiEnabled } from './tui.mjs';
 import { formatFindings } from './verdict.mjs';
-import { planWorktree, resumedWorktree, setupWorktree } from './worktree.mjs';
+import { assertCleanCheckout, planWorktree, resumedWorktree, setupWorktree } from './worktree.mjs';
 
 async function readStdin() {
   if (process.stdin.isTTY) return '';
@@ -241,6 +253,14 @@ function gitMetadataDirs(ctx) {
   return isInsideWorktree ? [] : [ctx.gitCommonDir];
 }
 
+// Directories the agent CLI is told it may write. Unlike gitMetadataDirs, this
+// always includes the Git common dir, even when it sits inside the checkout
+// (no-worktree mode): Codex's workspace-write sandbox keeps `.git` read-only
+// unless it is granted explicitly. Container mounts keep using ctx.addDirs.
+function agentAddDirs(ctx) {
+  return [...new Set([...ctx.addDirs, ...(ctx.gitCommonDir ? [ctx.gitCommonDir] : [])])];
+}
+
 function gitMetadataMount(ctx, mode) {
   return gitMetadataDirs(ctx).map((path) => ({ path, mode }));
 }
@@ -248,6 +268,7 @@ function gitMetadataMount(ctx, mode) {
 function manifestRole(phase) {
   if (phase.verdict) return 'verdict';
   if (phase.kind === 'gate') return 'gate';
+  if (phase.kind === 'evidence') return 'evidence';
   if (phase.kind === 'publish') return 'publish';
   if (phase.role === 'repair') return 'repair';
   return 'agent';
@@ -441,11 +462,250 @@ async function runGate(phase, ctx) {
   return { ok: true, gateReceipts, durationMs: Math.round(performance.now() - started), execution: execution.policy };
 }
 
-async function runPublish(phase, ctx, { remote, branch, base, approvedSha }) {
+async function selectEvidence(phase, ctx, variables, planPath, reusePlan) {
+  const { scenarios } = ctx.config.evidence;
+  const readPlan = async () =>
+    normalizeEvidencePlan(JSON.parse(await readFile(planPath, 'utf8')), scenarios, (message) => log(`  ${message}`));
+  if (reusePlan) {
+    try {
+      return await readPlan();
+    } catch (error) {
+      if (error.code !== 'ENOENT') log(`  saved evidence plan invalid: ${error.message}`);
+    }
+  }
+  const range = `${ctx.baseBranch}...HEAD`;
+  const [stat, diff, task] = await Promise.all([
+    ctx.git.output(['diff', '--stat', range, '--']),
+    ctx.git.output(['diff', '--no-ext-diff', range, '--']),
+    variables.TASK_FILE ? readFile(variables.TASK_FILE, 'utf8') : (ctx.state.data.task ?? ''),
+  ]);
+  const shorten = (value, limit) => (value.length > limit ? `${value.slice(0, limit)}\n[truncated]` : value);
+  const prompt = {
+    ...variables,
+    EVIDENCE_TASK: shorten(task, 24_000),
+    EVIDENCE_GUIDANCE:
+      task.match(/^## Evidence[ \t]*\r?\n([\s\S]*?)(?=^#{1,2}\s|(?![\s\S]))/m)?.[1]?.trim() || '(none)',
+    EVIDENCE_CATALOG: JSON.stringify(
+      Object.entries(scenarios).map(([name, { description }]) => ({ name, description })),
+      null,
+      2,
+    ),
+    EVIDENCE_DIFF_STAT: shorten(stat, 8_000),
+    EVIDENCE_DIFF: shorten(diff, 48_000),
+  };
+  const selector = { ...phase, kind: 'agent', role: undefined, permissions: [PERMISSIONS.READ_ONLY] };
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    await rm(planPath, { force: true });
+    try {
+      const result = await runAgent(selector, ctx, prompt);
+      if (result.repositoryChange) throw Object.assign(new Error(result.repositoryChange), { repositoryChanged: true });
+      await recordManifest(ctx, { ...result.manifest, role: 'evidence-selection' });
+      return await readPlan();
+    } catch (error) {
+      if (error.repositoryChanged || error instanceof CheckoutBranchError) throw error;
+      log(`  evidence selection attempt ${attempt} failed: ${error.message.split('\n')[0]}`);
+    }
+  }
+  return null;
+}
+
+async function runEvidence(phase, ctx, variables, { disabled, rerun }) {
+  const config = ctx.config.evidence;
+  const { git, state } = ctx;
+  const startedAt = new Date().toISOString();
+  const started = performance.now();
+  const approved = latestApprovedReview(state);
+  const inputSha = approved?.sha ?? null;
+  const evidence = /** @type {import('./types.js').EvidenceResult} */ ({
+    plan: null,
+    receipts: [],
+    committed: false,
+    dir: config.dir,
+    outcome: 'attention',
+  });
+  /** @param {{reason?: string, stalled?: string, skipped?: boolean}} [details] */
+  const finish = async ({ reason, stalled, skipped = false } = {}) => {
+    evidence.reason = reason ?? stalled;
+    if (skipped) evidence.outcome = 'skipped';
+    await recordManifest(
+      ctx,
+      manifestEntry(phase, ctx, {
+        inputSha,
+        outputSha: await git.revParse(),
+        status: stalled ? 'stalled' : 'completed',
+        evidenceEvent: 'evidence-finished',
+        evidence,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - started),
+      }),
+    );
+    log(`  evidence: ${evidence.outcome}${evidence.reason ? ` (${evidence.reason})` : ''}`);
+    return { stalled };
+  };
+  const progress = (type, details = {}) =>
+    recordManifest(
+      ctx,
+      manifestEntry(phase, ctx, {
+        inputSha,
+        status: 'completed',
+        evidenceEvent: type,
+        startedAt,
+        ...details,
+      }),
+    );
+  const previous = state.manifest.entries.findLast(
+    (entry) => entry.phase === phase.name && ['evidence-started', 'evidence-finished'].includes(entry.evidenceEvent),
+  );
+  let head = await git.revParse();
+  const pending = await evidenceWorktreePaths(git);
+  const interrupted =
+    ctx.resume &&
+    previous?.evidenceEvent === 'evidence-started' &&
+    previous.inputSha === inputSha &&
+    previous.configHash === ctx.configHash;
+  const canReset =
+    ctx.resume && state.data.worktreeCreated && (await git.currentBranch().catch(() => null)) === state.data.branch;
+  if (
+    pending.length &&
+    interrupted &&
+    canReset &&
+    config.dir &&
+    head === inputSha &&
+    pending.every((path) => path.startsWith(`${config.dir}/`))
+  ) {
+    await cleanupEvidenceDirectory(git, config.dir, inputSha);
+    log(`  restored interrupted evidence output under ${config.dir}`);
+  }
+  const remaining = await evidenceWorktreePaths(git);
+  if (remaining.length) {
+    return finish({ stalled: `evidence requires a clean worktree: ${remaining.join(', ')}` });
+  }
+  if (
+    ctx.resume &&
+    !rerun &&
+    previous?.status === 'completed' &&
+    previous.evidence &&
+    previous.inputSha === inputSha &&
+    previous.outputSha === head
+  )
+    return {};
+  const resumingReset = interrupted && previous.evidenceResetSha === head;
+  const priorCommit = (rerun || resumingReset) && approved && recordedEvidenceCommit(state, approved, head);
+  const interruptedCommit =
+    interrupted &&
+    config.dir &&
+    head !== inputSha &&
+    previous.evidenceAttempt &&
+    (await git.output(['log', '-1', '--format=%B', head]))
+      .split('\n')
+      .includes(`Aloop-Evidence-Attempt: ${previous.evidenceAttempt}`);
+  const commitDir = priorCommit ? priorCommit.evidence.dir : interruptedCommit ? config.dir : null;
+  const reset = canReset && Boolean(commitDir);
+  if (reset) {
+    const violations = await inspectEvidenceCommit(git, commitDir, inputSha, head);
+    if (violations.length)
+      return finish({ stalled: `evidence commit touched files outside ${commitDir}: ${violations.join(', ')}` });
+  }
+  const previouslyPublished =
+    reset &&
+    state.manifest.entries.some(
+      (entry) => entry.role === 'publish' && entry.status === 'completed' && entry.remoteSha === head,
+    );
+  const attempt = randomUUID();
+  evidence.replacesSha = reset
+    ? previouslyPublished
+      ? head
+      : (priorCommit?.evidence.replacesSha ?? previous?.evidenceReplacesSha ?? head)
+    : interrupted
+      ? previous.evidenceReplacesSha
+      : undefined;
+  await progress('evidence-started', {
+    evidenceAttempt: attempt,
+    evidenceReplacesSha: evidence.replacesSha,
+    ...(reset ? { evidenceResetSha: head } : {}),
+  });
+  if (reset) {
+    log(`  resetting recorded evidence commit ${head} to approved SHA ${inputSha}`);
+    await git.run(['reset', '--hard', inputSha]);
+    head = await git.revParse();
+  }
+  if (disabled) return finish({ reason: 'disabled-by-flag', skipped: true });
+  if (!approved || head !== inputSha) return finish({ reason: 'head-not-approved', skipped: true });
+  const planPath = join(state.dir, 'evidence-plan.json');
+  try {
+    evidence.plan = await selectEvidence(phase, ctx, variables, planPath, interrupted && !rerun);
+    if (evidence.plan) await writeFile(planPath, `${JSON.stringify(evidence.plan, null, 2)}\n`);
+  } catch (error) {
+    if (error.repositoryChanged || error instanceof CheckoutBranchError) return finish({ stalled: error.message });
+    log(`  evidence selection failed: ${error.message.split('\n')[0]}`);
+  }
+  if (!evidence.plan) return finish({ reason: 'invalid-plan' });
+  if (!evidence.plan.selected.length) {
+    evidence.outcome = 'none-selected';
+    return finish();
+  }
+  const result = await executeEvidence({
+    git,
+    config,
+    plan: evidence.plan,
+    worktree: ctx.worktree,
+    runDir: state.dir,
+    approvedSha: inputSha,
+    attempt,
+    warn: (message) => log(`  warning: ${message}`),
+    onReceipt: (receipt) => progress('evidence-scenario-finished', { evidenceReceipt: receipt }),
+    execute: async (name, env) => {
+      const { command } = config.scenarios[name];
+      const logs = join(state.dir, 'logs');
+      await mkdir(logs, { recursive: true });
+      const path = join(logs, `evidence-${name}.log`);
+      await tee(path, `\n=== ${new Date().toISOString()} ===\n`);
+      log(`  running evidence scenario ${name}`);
+      let writes = Promise.resolve();
+      try {
+        await runPhaseCommand(
+          {
+            ...commandInvocation(command, ctx),
+            env: { ...env, ALOOP_TASK_FILE: variables.TASK_FILE ?? '' },
+            policy: { mode: 'host' },
+          },
+          {
+            cwd: ctx.worktree,
+            timeoutMs: config.timeoutMs,
+            activeProcessPath: ctx.activeProcessPath,
+            onOutput: (text) => {
+              writes = writes.then(() => tee(path, text));
+            },
+          },
+        );
+      } catch (error) {
+        await writes;
+        await tee(path, `\n${error.message}\n`);
+        throw error;
+      } finally {
+        await writes;
+      }
+    },
+  });
+  evidence.receipts = result.receipts;
+  evidence.committed = result.committed;
+  if (
+    !result.reason &&
+    !result.stalled &&
+    evidence.receipts.every((receipt) => receipt.valid && receipt.outcome === 'passed')
+  )
+    evidence.outcome = 'passed';
+  return finish(result);
+}
+
+async function runPublish(phase, ctx, { remote, branch, base, approvedSha, expectedSha }) {
   const startedAt = new Date().toISOString();
   const started = performance.now();
   const inputSha = await ctx.git.revParse();
   const descriptionPath = join(ctx.state.dir, 'pr.md');
+  const evidenceEntry = ctx.state.manifest.entries.findLast((entry) => entry.role === 'evidence' && entry.evidence);
+  const evidence = evidenceEntry?.evidence;
   let result;
   let failure = null;
   try {
@@ -457,7 +717,14 @@ async function runPublish(phase, ctx, { remote, branch, base, approvedSha }) {
       prBodyPath: descriptionPath,
       draft: ctx.config.publish.draft ?? true,
       backend: ctx.config.publish.backend ?? 'github',
-      approvedSha,
+      approvedSha: expectedSha,
+      bodyAppendix: evidenceMarkdown(latestEvidence(ctx.state.manifest.entries, approvedSha)),
+      replacesEvidenceSha:
+        evidenceEntry?.status === 'completed' &&
+        evidenceEntry.inputSha === approvedSha &&
+        evidenceEntry.outputSha === inputSha
+          ? evidence.replacesSha
+          : undefined,
       ...(phase.hermetic ? { env: hermeticEnvironment(phase.hermetic) } : {}),
     });
   } catch (error) {
@@ -495,7 +762,14 @@ async function withRetries(phase, operation, { failed = /** @type {(value: any) 
       if (!failed(result)) return result;
       if (attempt === maxAttempts) return result;
     } catch (error) {
-      if (error.containerCleanupFailed || error.repositoryChanged || attempt === maxAttempts) throw error;
+      if (
+        error.containerCleanupFailed ||
+        error.repositoryChanged ||
+        error instanceof CheckoutBranchError ||
+        attempt === maxAttempts
+      ) {
+        throw error;
+      }
     }
     log(`  ${phase.name} attempt ${attempt}/${maxAttempts} failed; retrying`);
   }
@@ -583,7 +857,25 @@ async function captureRunSnapshot({ state, rootGit, baseBranch, branch, config, 
   };
 }
 
+class CheckoutBranchError extends Error {
+  constructor(phase, current, expected) {
+    super(
+      `checkout is on "${current ?? 'detached HEAD'}", not the run branch "${expected}"; switch back with git switch ${expected} and resume.`,
+    );
+    this.phase = phase;
+  }
+}
+
+async function checkoutBranchError(phase, ctx, branch) {
+  const current = await ctx.git.currentBranchOrNull();
+  return current === branch ? null : new CheckoutBranchError(phase, current, branch);
+}
+
 async function runAgent(phase, ctx, variables) {
+  if (!ctx.dryRun) {
+    const branchError = await checkoutBranchError(phase, ctx, variables.BRANCH);
+    if (branchError) throw branchError;
+  }
   const startedAt = new Date().toISOString();
   const started = performance.now();
   const inputSha = ctx.dryRun ? null : await ctx.git.revParse();
@@ -674,7 +966,9 @@ async function runAgent(phase, ctx, variables) {
     const { command, args, input } = adapter.command({
       prompt,
       cwd: agentCwd,
-      addDirs: worktreeWrite ? ctx.addDirs : [...artifactOnlyDirs, ...(sourceSnapshot ? [sourceSnapshot.path] : [])],
+      addDirs: worktreeWrite
+        ? agentAddDirs(ctx)
+        : [...artifactOnlyDirs, ...(sourceSnapshot ? [sourceSnapshot.path] : [])],
       timeoutMs: ctx.config.timeoutMs,
       agent: commandAgent,
       permissions: phase.permissions,
@@ -764,6 +1058,7 @@ async function runAgent(phase, ctx, variables) {
     // agent exits successfully; failed agents must leave their work untouched
     // for diagnosis, and every other engine still stalls on a dirty tree.
     let runnerCommit = null;
+    let branchError = null;
     if (
       adapter.runnerCommits === true &&
       !commandError &&
@@ -771,10 +1066,13 @@ async function runAgent(phase, ctx, variables) {
       isCommitProducingPhase(phase) &&
       (await ctx.git.isDirty())
     ) {
-      const message = commitMessageForRunner(phase);
-      await ctx.git.run(['add', '--all']);
-      await ctx.git.run(['commit', '-m', message]);
-      runnerCommit = { message, sha: await ctx.git.revParse() };
+      branchError = await checkoutBranchError(phase, ctx, variables.BRANCH);
+      if (!branchError) {
+        const message = commitMessageForRunner(phase);
+        await ctx.git.run(['add', '--all']);
+        await ctx.git.run(['commit', '-m', message]);
+        runnerCommit = { message, sha: await ctx.git.revParse() };
+      }
     }
 
     const refsAfter = artifactOnly ? await ctx.git.refs() : null;
@@ -792,12 +1090,14 @@ async function runAgent(phase, ctx, variables) {
     });
     const worktreeChange =
       artifactOnly &&
-      (outputSha !== inputSha
+      // A deleted run branch is reported by the ref check, so don't also report "advanced HEAD ... to null".
+      (outputSha !== inputSha && outputSha !== null
         ? `${phase.name} phase advanced HEAD from ${inputSha} to ${outputSha}`
         : statusBefore !== (await ctx.git.status())
           ? `${phase.name} phase changed files in the worktree`
           : null);
-    const repositoryChange = [worktreeChange, repositoryRefChange].filter(Boolean).join('\n') || null;
+    const repositoryChange =
+      [branchError?.message, worktreeChange, repositoryRefChange].filter(Boolean).join('\n') || null;
     const warnings = [];
     if (!repositoryChange && !commandError && refChanges?.ignored.length) {
       const refs = refChanges.ignored;
@@ -937,6 +1237,7 @@ export async function runLoop(options = {}) {
   const slug = name;
   const configuredBranch = args.branch ?? `${config.branchPrefix}${slug}`;
   const runsDir = resolve(repoRoot, config.runsDir);
+  if (!args.dryRun && !args.resume && !config.worktrees) await assertCleanCheckout(rootGit, repoRoot);
   const state = await RunState.open(
     runsDir,
     slug,
@@ -1035,10 +1336,7 @@ export async function runLoop(options = {}) {
     await state.record({ status: 'running', preset, presetCwd: preset ? presetResolutionCwd : null });
     runStarted = true;
     const configuredAgentSettings = Object.fromEntries(
-      config.resolvedPhases
-        .flatMap((phase) => [phase, ...(phase.reviewers ?? []), ...(phase.repair ?? [])])
-        .filter((phase) => phase.kind === 'agent')
-        .map((phase) => [phase.name, resolvePhaseAgent(config, phase)]),
+      agentPhases(config).map((phase) => [phase.name, resolvePhaseAgent(config, phase)]),
     );
     const savedAgentSettings = args.resume && !args.config ? state.data.agentSettings : null;
     if (savedAgentSettings) {
@@ -1085,12 +1383,17 @@ export async function runLoop(options = {}) {
       await state.record({ agentSettings, ...(configOverrides ? { configOverrides } : {}) });
     }
 
-    const savedWorktree = args.resume ? await resumedWorktree(rootGit, repoRoot, branch, state.data.worktree) : null;
+    const savedWorktree = args.resume
+      ? await resumedWorktree(rootGit, repoRoot, branch, state.data.worktree, { dryRun: args.dryRun })
+      : null;
     const { worktree, created, worktreeCreated, willCreate } = savedWorktree
       ? { worktree: savedWorktree, created: false, worktreeCreated: false, willCreate: false }
       : args.dryRun
         ? { ...(await planWorktree(rootGit, config, slug, branch, repoRoot)), created: false, worktreeCreated: false }
-        : { ...(await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch)), willCreate: false };
+        : {
+            ...(await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch, { resume: args.resume })),
+            willCreate: false,
+          };
     const worktreeGit = new GitFacade(worktree);
     const gitCommonDir = args.dryRun ? null : resolve(worktree, await worktreeGit.commonDir());
     const ownsWorktree = !savedWorktree
@@ -1154,8 +1457,9 @@ export async function runLoop(options = {}) {
     // of a fresh run. Dry runs keep plain output — their rendered prompts are
     // the point.
     const quiet = resolveQuiet(args, config);
+    const progressOutput = getProgressOutput();
     if (!args.dryRun && quiet.enabled) {
-      activeRenderer = createQuietRenderer({ heartbeatMs: quiet.heartbeatMs });
+      activeRenderer = createQuietRenderer({ heartbeatMs: quiet.heartbeatMs, output: progressOutput });
       setRenderer(activeRenderer);
     }
 
@@ -1198,7 +1502,8 @@ export async function runLoop(options = {}) {
 
     log(`task      : ${name}`);
     if (taskFile) log(`task file : ${taskFile}`);
-    log(`branch    : ${branch}${created ? ' (created)' : ''}`);
+    const branchDetail = args.dryRun && !config.worktrees ? ' (will switch in place)' : created ? ' (created)' : '';
+    log(`branch    : ${branch}${branchDetail}`);
     log(`base      : ${baseBranch}`);
     if (presetPromptDir) log(`preset    : ${preset} (${presetPromptDir})`);
     log(`worktree  : ${worktree}`);
@@ -1232,7 +1537,12 @@ export async function runLoop(options = {}) {
       pullRequest: state.data.pullRequest ?? state.manifestMetadata.pullRequest ?? null,
     };
 
-    if (!args.dryRun && !quiet.enabled && tuiEnabled({ isTTY: process.stdout.isTTY, noTui: args.noTui })) {
+    if (
+      !args.dryRun &&
+      !quiet.enabled &&
+      !progressOutput &&
+      tuiEnabled({ isTTY: process.stdout.isTTY, noTui: args.noTui })
+    ) {
       activeRenderer = createTuiRenderer({ config, state, summary });
       setRenderer(activeRenderer);
     }
@@ -1245,6 +1555,7 @@ export async function runLoop(options = {}) {
       recordBudgetStall,
       recordManifest,
       runAgent,
+      runEvidence,
       runGate,
       runPublish,
       withRetries,
@@ -1263,6 +1574,13 @@ export async function runLoop(options = {}) {
       confirmInput,
       terminalOpener,
       operations,
+    }).catch(async (error) => {
+      if (!(error instanceof CheckoutBranchError)) throw error;
+      summary.stalled = { phase: error.phase.name, reason: error.message };
+      await recordManifest(
+        ctx,
+        manifestEntry(error.phase, ctx, { status: 'stalled', failure: { reason: error.message } }),
+      );
     });
 
     // Keep the last entered phase and its start time for completed or stalled runs.

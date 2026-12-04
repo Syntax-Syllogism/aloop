@@ -56,6 +56,8 @@ The default pipeline:
 6. `pr-description`: write the pull request title and body in the run directory.
 7. `publish`: push and verify the branch, then create or update a draft pull request.
 
+The opt-in [evidence phase](docs/evidence.md) runs advisory scenarios after review and reports the results in the pull request.
+
 Phases pass work to each other through files, not shared agent sessions. A review verdict looks like `{ verdict, summary, blocking, nits }`, and a malformed one fails closed. The runner never merges a branch, and it never mistakes an agent's prose for a test result.
 
 Optionally, a repeated-blocker judge can stop a review/address deadlock as soon as every blocker in a new round repeats one from the prior round. See [the judge guide](docs/judge.md).

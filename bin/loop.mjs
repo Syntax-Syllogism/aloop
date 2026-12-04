@@ -102,6 +102,7 @@ const OPTION_BLOCKS = {
     '      --phases a,b,c      Override the configured phase list',
     '      --max-rounds <n>    Cap on review/repair rounds',
     '      --no-judge          Disable a configured repeated-blocker judge for this run',
+    '      --no-evidence       Skip configured evidence scenarios for this run',
     '      --on-repeat <action> Judge action: stall or continue',
     '      --from <phase>      Start at this phase (with --resume, re-run it even if complete)',
     '      --preset <name|path> Activate a bundled preset or external preset directory',
@@ -196,6 +197,7 @@ export function parseLoopArgs(argv) {
       phases: { type: 'string' },
       'max-rounds': { type: 'string' },
       'no-judge': { type: 'boolean' },
+      'no-evidence': { type: 'boolean' },
       'on-repeat': { type: 'string' },
       from: { type: 'string' },
       resume: { type: 'boolean' },
@@ -307,6 +309,7 @@ export function parseLoopArgs(argv) {
       : undefined,
     maxRounds,
     noJudge: values['no-judge'],
+    noEvidence: values['no-evidence'],
     onRepeat: values['on-repeat'],
     from: values.from,
     resume: values.resume,
@@ -493,7 +496,10 @@ export async function watchCommand(args, { cwd = process.cwd(), output = process
       }
       if (result.done) return 0;
       const event = result.value;
-      if (args.only === 'status' && (event.type === 'phase' || event.type === 'decision')) {
+      if (
+        args.only === 'status' &&
+        (event.type === 'phase' || event.type === 'decision' || event.type.startsWith('evidence-'))
+      ) {
         next = iterator.next();
         continue;
       }
@@ -587,6 +593,17 @@ function printStatus(run, output = console, metrics = null) {
   output.log(`started  : ${run.phaseStartedAt ?? '-'}`);
   output.log(`verdict  : ${run.verdict ?? '-'}`);
   output.log(`gate     : ${run.gateStatus ?? '-'}`);
+  if (run.evidence) {
+    output.log(`evidence : ${run.evidence.outcome}${run.evidence.reason ? ` (${run.evidence.reason})` : ''}`);
+    if (run.evidence.outcome === 'none-selected') output.log(`           ${run.evidence.plan.reason}`);
+    for (const receipt of run.evidence.receipts) {
+      const details = receipt.problems.length ? ` (${receipt.problems.join('; ')})` : '';
+      output.log(`           ${receipt.scenario}: ${receipt.outcome}${details}`);
+    }
+    for (const { name, reason } of run.evidence.plan?.skipped ?? []) {
+      output.log(`           ${name}: skipped (${reason})`);
+    }
+  }
   if (run.judge) {
     const outcome = run.judge.failure
       ? `failed: ${run.judge.failure}`
@@ -652,6 +669,7 @@ function printInspect(run, output = console, metrics = null) {
       'agentSource',
       'verdict',
       'gateReceipts',
+      'evidence',
       'matchSummary',
       'decision',
       'failure',
@@ -672,7 +690,7 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
   if (args.command === 'list') {
     const result = await listRuns(options);
     if (args.metrics) {
-      for (const run of result) run.metrics = await metricsForRun(run);
+      for (const run of result) Object.assign(run, { metrics: await metricsForRun(run) });
     }
     if (args.json) output.log(JSON.stringify(result, null, 2));
     else printList(result, output, args.metrics);

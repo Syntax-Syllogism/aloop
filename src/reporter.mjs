@@ -1,11 +1,22 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 
+/** @type {AsyncLocalStorage<NodeJS.WriteStream>} */
+const progressOutput = new AsyncLocalStorage();
+
+export function withProgressOutput(stream, run) {
+  return progressOutput.run(stream, run);
+}
+
+export function getProgressOutput() {
+  return progressOutput.getStore();
+}
+
 // Renderer seam: `log`/`banner` fan out to whichever renderer is active so a
 // second renderer (e.g. the TUI in tui.mjs) can slot in without runner.mjs or
-// pipeline.mjs knowing which one is live. `report` is deliberately left alone
-// — callers stop the alternate renderer and reset to plain before calling it,
-// so the final summary always prints as normal scrollback text.
+// pipeline.mjs knowing which one is live. Callers stop alternate renderers
+// before calling `report` so the final summary uses the plain output.
 let activeRenderer = null;
 
 export function setRenderer(renderer) {
@@ -21,7 +32,9 @@ export function log(message) {
     activeRenderer.log(message);
     return;
   }
-  console.log(message);
+  const stream = getProgressOutput();
+  if (stream) stream.write(`${message}\n`);
+  else console.log(message);
 }
 
 export function banner(text) {
@@ -41,7 +54,7 @@ export function writeOutput(text) {
     activeRenderer.output?.(text);
     return;
   }
-  process.stdout.write(text);
+  (getProgressOutput() ?? process.stdout).write(text);
 }
 
 export function describeAgent(agent) {
@@ -103,7 +116,7 @@ export async function confirm(question, { input = null, terminalOpener = openTer
       closeInput = confirmationInput !== process.stdin;
     }
   }
-  const rl = createInterface({ input: confirmationInput, output: process.stdout });
+  const rl = createInterface({ input: confirmationInput, output: getProgressOutput() ?? process.stdout });
   try {
     const answer = await rl.question(`${question} [Y/n/q] `);
     const normalized = answer.trim().toLowerCase();

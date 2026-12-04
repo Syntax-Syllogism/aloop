@@ -41,7 +41,17 @@ export class GitFacade {
   }
 
   async currentBranch() {
-    return this.output(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    const ref = await this.output(['symbolic-ref', '--quiet', 'HEAD']);
+    return ref.replace(/^refs\/heads\//, '');
+  }
+
+  async currentBranchOrNull() {
+    try {
+      return await this.currentBranch();
+    } catch (error) {
+      if (error.code !== 1) throw error;
+      return null;
+    }
   }
 
   async revParse(ref = 'HEAD') {
@@ -84,8 +94,17 @@ export class GitFacade {
     return Boolean(await this.status(options));
   }
 
-  async push(remote, branch, { setUpstream = true, ...options } = {}) {
-    return this.run(['push', ...(setUpstream ? ['--set-upstream'] : []), remote, branch], options);
+  async push(remote, branch, { setUpstream = true, leaseSha = undefined, ...options } = {}) {
+    return this.run(
+      [
+        'push',
+        ...(setUpstream ? ['--set-upstream'] : []),
+        ...(leaseSha ? [`--force-with-lease=refs/heads/${branch}:${leaseSha}`] : []),
+        remote,
+        branch,
+      ],
+      options,
+    );
   }
 
   async lsRemote(remote, branch, options = {}) {
@@ -122,6 +141,11 @@ export class GitFacade {
     const remotes = await this.remotes();
     if (remotes.includes('origin')) return 'origin';
     return remotes[0] ?? null;
+  }
+
+  async switchBranch(branch, { create = false, base = undefined } = {}) {
+    const args = create ? ['-c', branch, '--', base] : ['--no-guess', '--', branch];
+    await this.run(['switch', '--no-overwrite-ignore', ...args]);
   }
 
   /**

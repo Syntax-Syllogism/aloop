@@ -35,6 +35,8 @@ Judge decisions, including skipped ones, are manifest entries with role `judge`.
 
 **`active-command.json`** exists while setup, a gate, or an agent command is running. It holds the child PID and, where process groups exist, the process-group ID. For a hermetic command it also records the `container` runtime and name. It's removed when the command exits or fails. `aloop cancel` uses it to terminate the command tree. For a hermetic command, cancel removes the container first (after checking that the configured runtime matches) and only then clears the record. Resume protection uses it to detect a command that's still alive even if the runner's lock owner has already stopped.
 
+The [evidence phase](evidence.md) adds three run-directory artefacts: `evidence-plan.json` (the selector's plan), `evidence/` (copies of each scenario's `summary.json`), and `logs/evidence-<scenario>.log` (each scenario's output). Before a rerun replaces `evidence/`, the previous copy moves to an `evidence-history-*` directory. When `evidence.dir` is configured, the committed output lives in that worktree directory instead.
+
 ### Writes and versions
 
 `state.json` and `manifest.json` carry a `schemaVersion` (currently `1`). Each is written by replacing a completed temporary file, so a crash mid-write leaves the previous complete file in place. An abandoned `.tmp` file is never treated as the checkpoint. `snapshot.json` uses `snapshotVersion` (currently `1`) with the same atomic replacement. It's written once and not replaced on resume.

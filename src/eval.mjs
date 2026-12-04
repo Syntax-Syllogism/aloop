@@ -33,7 +33,7 @@ const exec = promisify(execFile);
  *
  * @typedef {Object} EvalConfig
  * @property {string} name
- * @property {string} [engine]
+ * @property {import('./types.js').EngineEntry} [engine]
  * @property {string[]} [phases]
  * @property {Record<string, unknown>} [configExtra]
  * @property {((task: EvalTask) => string)|string} [configSource]

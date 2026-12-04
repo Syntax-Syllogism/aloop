@@ -187,6 +187,8 @@ export async function publish(options = {}) {
     draft = true,
     backend = 'github',
     approvedSha = null,
+    bodyAppendix = '',
+    replacesEvidenceSha = null,
     env,
   } = /** @type {any} */ (options);
   if (!git || typeof git.push !== 'function' || typeof git.lsRemote !== 'function') {
@@ -204,10 +206,21 @@ export async function publish(options = {}) {
 
   const localSha = approvedSha ?? (await git.revParse());
   const description = parsePullRequestDescription(await readFile(prBodyPath, 'utf8'));
+  if (bodyAppendix) description.body += `\n\n${bodyAppendix}`;
   const bodyFilePath = join(dirname(prBodyPath), '.pr-body.md');
   await writeFile(bodyFilePath, `${description.body}\n`, 'utf8');
   try {
-    await git.push(remote, branch, { setUpstream: true, ...(env ? { env } : {}) });
+    const pushOptions = { setUpstream: true, ...(env ? { env } : {}) };
+    try {
+      await git.push(remote, branch, pushOptions);
+    } catch (error) {
+      if (
+        !replacesEvidenceSha ||
+        (await git.lsRemote(remote, branch, env ? { env } : {}).catch(() => null)) !== replacesEvidenceSha
+      )
+        throw error;
+      await git.push(remote, branch, { ...pushOptions, leaseSha: replacesEvidenceSha });
+    }
     const remoteSha = await git.lsRemote(remote, branch, env ? { env } : {});
     if (remoteSha.toLowerCase() !== localSha.toLowerCase()) {
       throw new PublishError(

@@ -2,6 +2,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRunsDir } from './config.mjs';
+import { latestEvidence } from './evidence.mjs';
 import { GitFacade } from './git.mjs';
 import { describeJudgeEntry, judgeOutcome } from './judge.mjs';
 import { hashConfig, hashText } from './manifest.mjs';
@@ -56,6 +57,7 @@ export async function getRunStatus(runsDir, name) {
     startedAt: info.startedAt,
     updatedAt: info.updatedAt,
     prUrl: info.prUrl,
+    ...(info.evidence ? { evidence: info.evidence } : {}),
     metrics: info.metrics,
   };
 }
@@ -81,6 +83,7 @@ function getRunStatusFields(info) {
     updatedAt: info.updatedAt,
     taskFile: info.taskFile,
     prUrl: info.prUrl,
+    ...(info.evidence ? { evidence: info.evidence } : {}),
   };
 }
 
@@ -268,6 +271,15 @@ function deriveDecisions(phases) {
 
 function summarizeRun(slug, runDir, state, manifest, lock) {
   const phases = manifest.phases ?? [];
+  const evidence = latestEvidence(phases);
+  const evidenceEvents = phases
+    .filter((entry) => entry.evidenceEvent)
+    .map((entry) => ({
+      type: entry.evidenceEvent,
+      approvedSha: entry.inputSha,
+      ...(entry.evidenceReceipt ? { receipt: entry.evidenceReceipt } : {}),
+      ...(entry.evidence ? { evidence: entry.evidence } : {}),
+    }));
   const stalled = state.stalled;
   const status = deriveStatus(state, { phases }, lock);
   return {
@@ -286,6 +298,8 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
     phaseStartedAt: state.phaseStartedAt ?? null,
     verdict: deriveVerdict(state, phases),
     gateStatus: deriveGateStatus(phases),
+    ...(evidence ? { evidence } : {}),
+    ...(evidenceEvents.length ? { evidenceEvents } : {}),
     judge: deriveJudge(phases),
     decisions: deriveDecisions(phases),
     prUrl: canonicalPrUrl(state, manifest),
@@ -386,6 +400,12 @@ function decisionEvents(repoRoot, run, at, seen) {
     .map((decision) => watchEvent('decision', repoRoot, run, at, null, null, { decision }));
 }
 
+function evidenceEvents(repoRoot, run, at, seen) {
+  return (run.evidenceEvents ?? [])
+    .slice(seen)
+    .map(({ type, ...details }) => watchEvent(type, repoRoot, run, at, null, null, details));
+}
+
 /**
  * Poll persisted run state and yield compact events for net changes.
  * @param {{repos: string[], configPath?: string, names?: string[], intervalMs?: number,
@@ -444,6 +464,7 @@ export async function* watchRuns(options) {
           } else {
             yield watchEvent('appeared', context.repoRoot, run, at);
             yield* decisionEvents(context.repoRoot, run, at, 0);
+            yield* evidenceEvents(context.repoRoot, run, at, 0);
           }
           continue;
         }
@@ -453,6 +474,7 @@ export async function* watchRuns(options) {
           yield watchEvent('phase', context.repoRoot, run, at, prior.currentPhase, run.currentPhase);
         }
         yield* decisionEvents(context.repoRoot, run, at, prior.decisions?.length ?? 0);
+        yield* evidenceEvents(context.repoRoot, run, at, prior.evidenceEvents?.length ?? 0);
       }
       if (initializedRoots.has(context.repoRoot)) {
         for (const [key, run] of priorForRepo) {
@@ -539,6 +561,7 @@ function replayTimeline(phases) {
     outputSha: entry.outputSha ?? null,
     verdict: entry.verdict ?? null,
     gateReceipts: entry.gateReceipts ?? [],
+    ...(entry.evidence ? { evidence: entry.evidence } : {}),
     prompt: entry.promptHash ? replayPrompt(entry) : null,
   }));
 }

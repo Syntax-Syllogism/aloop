@@ -4,7 +4,7 @@
 
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PERMISSIONS, validateAgent } from './adapters.mjs';
 import { normalizeHermeticConfig, resolvePhaseHermetic } from './hermetic.mjs';
@@ -32,6 +32,7 @@ const defaults = {
   reviewRouting: null,
   publish: { backend: 'github', draft: true },
   gate: [],
+  evidence: null,
   // Commands run once in a newly created worktree before the first phase.
   // An empty list keeps the generic runner package-manager agnostic.
   setup: [],
@@ -121,6 +122,18 @@ const builtinPhases = {
     permissions: [PERMISSIONS.WRITE_WORKTREE],
     retry: { maxAttempts: 1 },
   },
+  evidence: {
+    kind: 'evidence',
+    role: 'evidence',
+    prompt: 'evidence',
+    optional: true,
+    requiresCleanTree: true,
+    inputs: ['commit', 'verdict'],
+    outputs: ['evidence-receipt', 'evidence-commit'],
+    postconditions: ['clean-tree', 'evidence-scoped'],
+    permissions: [PERMISSIONS.WRITE_WORKTREE],
+    retry: { maxAttempts: 1 },
+  },
   // The description agent may only author the run-dir PR description. The
   // driver owns all remote mutations in the following publish phase.
   'pr-description': {
@@ -172,14 +185,14 @@ const PLATFORM_COMMAND_KEYS = ['posix', 'windows', 'pwsh', 'cmd'];
  * variant needed on this host fails fast with a phase/index-named error
  * instead of stalling mid-run.
  *
- * @typedef {{ kind: 'shell' | 'argv', argv?: string[], shellString?: string, display: string, shellHint?: 'pwsh' | 'cmd' }} NormalizedCommand
+ * @typedef {import('./types.js').NormalizedCommand} NormalizedCommand
  *
  * @param {*} entry
  * @param {{ label?: string, index?: number, platform?: NodeJS.Platform }} [options]
  * @returns {NormalizedCommand}
  */
 export function normalizeCommandEntry(entry, { label, index, platform = process.platform } = {}) {
-  const where = `${label}[${index}]`;
+  const where = index === undefined ? label : `${label}[${index}]`;
   if (typeof entry === 'string') {
     if (!entry.trim()) throw new Error(`${where} must be a non-empty command string.`);
     return { kind: 'shell', shellString: entry, display: entry };
@@ -256,6 +269,71 @@ function validateMaxRounds(value, label) {
   }
 }
 
+function objectMap(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object.`);
+  }
+  return value;
+}
+
+export function normalizeEvidenceConfig(value, defaultTimeoutMs) {
+  if (value == null) return null;
+  const { dir = null, resources = {}, timeoutMs = defaultTimeoutMs, scenarios = {} } = objectMap(value, 'evidence');
+  const parts = typeof dir === 'string' ? dir.split(/[\\/]/).filter((part) => part && part !== '.') : [];
+  if (
+    dir !== null &&
+    (typeof dir !== 'string' ||
+      !dir.trim() ||
+      !parts.length ||
+      dir.startsWith('/') ||
+      win32.parse(dir).root ||
+      parts.some(
+        (part) =>
+          part === '..' ||
+          /^\.git[. ]*$/i.test(part) ||
+          /[:\0]/.test(part) ||
+          (process.platform === 'win32' && /[. ]$/.test(part)),
+      ))
+  ) {
+    throw new Error('evidence.dir must be null or a repo-relative directory without ".." or Git metadata.');
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
+    throw new Error('evidence.timeoutMs must be an integer from 0 (disabled) to 2147483647.');
+  }
+  const resourceKeys = new Set(['SCENARIO', 'OUT']);
+  for (const [key, resource] of Object.entries(objectMap(resources, 'evidence.resources'))) {
+    const upper = key.toUpperCase();
+    if (
+      !key ||
+      /[=\0]/.test(key) ||
+      resourceKeys.has(upper) ||
+      typeof resource !== 'string' ||
+      resource.includes('\0')
+    ) {
+      throw new Error(
+        `Invalid evidence.resources.${key}; use a unique, unreserved environment name and a string value.`,
+      );
+    }
+    resourceKeys.add(upper);
+  }
+  return {
+    dir: dir === null ? null : parts.join('/'),
+    resources,
+    timeoutMs,
+    scenarios: Object.fromEntries(
+      Object.entries(objectMap(scenarios, 'evidence.scenarios')).map(([name, entry]) => {
+        if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new Error(`Invalid evidence scenario name "${name}".`);
+        const label = `evidence.scenarios.${name}`;
+        const { description, command } = objectMap(entry, label);
+        if (typeof description !== 'string' || !description.trim()) {
+          throw new Error(`${label}.description must be a non-empty string.`);
+        }
+        return [name, { description, command: normalizeCommandEntry(command, { label: `${label}.command` }) }];
+      }),
+    ),
+  };
+}
+
 function toPhase(entry, index) {
   if (typeof entry === 'string') {
     const builtin = builtinPhases[entry];
@@ -268,10 +346,11 @@ function toPhase(entry, index) {
   // Only an explicit boolean true permits skipping a custom phase. This keeps
   // configuration typos such as `optional: 'false'` required by default.
   phase.optional = phase.optional === true;
-  if (!['agent', 'gate', 'publish'].includes(phase.kind)) {
-    throw new Error(`Phase "${phase.name}" needs kind "agent", "gate", or "publish".`);
+  if (!['agent', 'gate', 'evidence', 'publish'].includes(phase.kind)) {
+    throw new Error(`Phase "${phase.name}" needs kind "agent", "gate", "evidence", or "publish".`);
   }
-  if (phase.kind === 'agent' && !phase.prompt) phase.prompt = phase.name;
+  if (phase.kind === 'evidence') phase.prompt ??= 'evidence';
+  if (phase.kind === 'agent') phase.prompt ??= phase.name;
   for (const field of ['inputs', 'outputs', 'postconditions', 'permissions']) {
     if (phase[field] === undefined) phase[field] = [];
     if (!Array.isArray(phase[field]) || phase[field].some((value) => typeof value !== 'string')) {
@@ -334,6 +413,9 @@ export function normalizePhases(entries, { maxRounds }) {
         ? { name: referenceName, ...source }
         : { name: referenceName, ...source, ...reference };
     const repair = toPhase(descriptor, index);
+    if (repair.kind === 'evidence') {
+      throw new Error(`Evidence phase "${repair.name}" must run after the review and repair loop.`);
+    }
     if (sourceIndex !== undefined && list[sourceIndex].role === 'repair') consumedRepairs.add(sourceIndex);
     if (repair.verdict) {
       throw new Error(`Phase "${parentName}" cannot repair verdict phase "${repair.name}".`);
@@ -370,12 +452,46 @@ export function normalizePhases(entries, { maxRounds }) {
   return result;
 }
 
-function assertPublishablePhaseOrder(resolvedPhases) {
-  const isPublishingPhase = (phase) =>
+function isPublishingPhase(phase) {
+  return (
     phase.kind === 'publish' ||
-    phase.requiresCleanTree === true ||
+    (phase.kind !== 'evidence' && phase.requiresCleanTree === true) ||
     phase.outputs.includes('pull-request') ||
-    phase.outputs.includes('pull-request-description');
+    phase.outputs.includes('pull-request-description')
+  );
+}
+
+function assertEvidencePlacement(phases, evidence) {
+  const evidencePhases = phases.filter((phase) => phase.kind === 'evidence');
+  if (!evidencePhases.length) return;
+  const [phase, duplicate] = evidencePhases;
+  if (duplicate)
+    throw new Error(`Evidence phase "${duplicate.name}" duplicates "${phase.name}"; configure at most one.`);
+  const index = phases.indexOf(phase);
+  const verdictIndex = phases.findLastIndex((entry) => entry.verdict || entry.role === 'verdict');
+  const after = phases.slice(index + 1);
+  if (
+    verdictIndex < 0 ||
+    verdictIndex >= index ||
+    phase.outputs.includes('commit') ||
+    phases.slice(verdictIndex + 1, index).some(isPublishingPhase)
+  ) {
+    throw new Error(
+      `Evidence phase "${phase.name}" must run after the final verdict and before PR description or publish.`,
+    );
+  }
+  const publishingIndex = after.findIndex(isPublishingPhase);
+  const commit =
+    publishingIndex >= 0 && after.slice(0, publishingIndex).find((entry) => entry.outputs.includes('commit'));
+  if (commit) {
+    throw new Error(`Commit-producing phase "${commit.name}" must run before evidence phase "${phase.name}".`);
+  }
+  if (!evidence) throw new Error(`Phase "${phase.name}" requires an evidence config block.`);
+  if (!Object.keys(evidence.scenarios).length)
+    throw new Error(`Phase "${phase.name}" requires a non-empty evidence.scenarios map.`);
+}
+
+function assertPublishablePhaseOrder(resolvedPhases) {
   let violation;
 
   for (let publishingIndex = 0; publishingIndex < resolvedPhases.length; publishingIndex += 1) {
@@ -460,16 +576,20 @@ function normalizeEngines(engines, customAdapters) {
 function configuredAgentPhaseNames(phases, maxRounds) {
   return normalizePhases(phases, { maxRounds })
     .flatMap((phase) => [phase, ...(phase.reviewers ?? []), ...(phase.repair ?? [])])
-    .filter((phase) => phase.kind === 'agent')
+    .filter(hasAgent)
     .map((phase) => phase.name);
+}
+
+function hasAgent(phase) {
+  return phase.kind === 'agent' || phase.kind === 'evidence';
 }
 
 function validateEngineKeys(engines, resolvedPhases, configuredPhases, maxRounds) {
   const allActive = resolvedPhases.flatMap((phase) => [phase, ...(phase.reviewers ?? []), ...(phase.repair ?? [])]);
-  const active = new Set(allActive.filter((phase) => phase.kind === 'agent').map((phase) => phase.name));
+  const active = new Set(allActive.filter(hasAgent).map((phase) => phase.name));
   const known = new Set([
     ...Object.entries(builtinPhases)
-      .filter(([, phase]) => phase.kind === 'agent')
+      .filter(([, phase]) => hasAgent(phase))
       .map(([name]) => name),
     ...configuredAgentPhaseNames(configuredPhases, maxRounds),
     ...Object.keys(specializedReviewPrompts).map((role) => `review-${role}`),
@@ -477,7 +597,7 @@ function validateEngineKeys(engines, resolvedPhases, configuredPhases, maxRounds
 
   for (const key of Object.keys(engines)) {
     if (key === 'default' || active.has(key)) continue;
-    if (builtinPhases[key] && builtinPhases[key].kind !== 'agent') {
+    if (builtinPhases[key] && !hasAgent(builtinPhases[key])) {
       throw new Error(`engines.${key} has no effect: "${key}" is not an agent phase.`);
     }
     if (known.has(key)) {
@@ -677,6 +797,7 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
   }
   normalizeCommandList(merged.setup, { label: 'setup' });
   normalizeCommandList(merged.gate, { label: 'gate' });
+  merged.evidence = normalizeEvidenceConfig(merged.evidence, merged.timeoutMs);
   if (merged.shell !== null && (typeof merged.shell !== 'string' || !merged.shell.trim())) {
     throw new Error('`shell` must be null (auto-detect) or a non-empty string.');
   }
@@ -752,8 +873,12 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
     ...(entry.reviewers ?? []),
     ...(entry.repair ?? []),
   ])) {
+    if (phase.kind === 'evidence' && phase.hermetic !== undefined) {
+      throw new Error(`Evidence phase "${phase.name}" runs on the host and does not support a hermetic setting.`);
+    }
     phase.hermetic = resolvePhaseHermetic(phase.hermetic, merged.hermetic, phase.kind);
   }
+  assertEvidencePlacement(merged.resolvedPhases, merged.evidence);
   assertPublishablePhaseOrder(merged.resolvedPhases);
   const allResolvedPhases = merged.resolvedPhases.flatMap((phase) => [phase, ...(phase.repair ?? [])]);
   for (const phase of allResolvedPhases) {
