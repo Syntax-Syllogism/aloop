@@ -1,10 +1,16 @@
 import { defineCollection } from 'astro:content';
+import { glob } from 'astro/loaders';
 import { docsSchema } from '@astrojs/starlight/schema';
-import { docsGlobLoader } from '@syntax-syllogism/docs-theme';
+import { generateDocsId, normalizeDocsBase } from '@syntax-syllogism/docs-theme';
 
 export const collections = {
   docs: defineCollection({
-    loader: docsGlobLoader({ base: '../docs' }),
+    // docsGlobLoader, minus docs/evidence/: aloop run evidence, not published docs.
+    loader: glob({
+      base: normalizeDocsBase('../docs'),
+      pattern: ['**/*.md', '!evidence/**'],
+      generateId: generateDocsId,
+    }),
     schema: docsSchema(),
   }),
 };

@@ -59,7 +59,8 @@ import {
 import { phaseIsSkippable, publishingAttestation } from '../src/policy.mjs';
 import { assessReviewRisk, normalizeReviewRouting } from '../src/review-routing.mjs';
 import { APPROVED } from '../src/verdict.mjs';
-import { formatPhase } from '../src/reporter.mjs';
+import { formatPhase, withProgressOutput } from '../src/reporter.mjs';
+import { watchRuns } from '../src/run-read.mjs';
 import workItemPreset from '../presets/work-item/loop.config.mjs';
 
 const exec = promisify(execFile);
@@ -208,6 +209,83 @@ async function repoFixture({ config = null, phases = null } = {}) {
 async function openFixtureState(runs, slug, seed, options = {}) {
   return RunState.open(runs, slug, seed, { resume: true, ...options, lock: false });
 }
+
+test('network failures from an engine, setup, and gate report a resumable stall', async (t) => {
+  const originalExitCode = process.exitCode;
+  t.after(() => {
+    process.exitCode = originalExitCode;
+  });
+  for (const phase of ['implement', 'setup', 'gate']) {
+    const detail = phase === 'implement' ? 'ERROR: Reconnecting... waiting for network' : 'npm error network';
+    const script = `${phase === 'implement' ? 'console.error("ERROR: Reconnecting... 2/5");' : ''}
+      console.error(${JSON.stringify(detail)}); process.exitCode = 1;`;
+    const argv = JSON.stringify([process.execPath, '-e', script]);
+    const command =
+      phase === 'implement'
+        ? `engines: { default: 'codex' }, adapters: { codex: { command() {
+          const [command, ...args] = ${argv};
+          return { command, args };
+        } } }`
+        : `${phase}: [{ argv: ${argv} }]`;
+    const { root, workItem } = await repoFixture({
+      config: `export default { worktrees: ${phase === 'setup'}, phases: ['${phase === 'setup' ? 'gate' : phase}'],
+        ${phase === 'setup' ? 'gate: [{ argv: ["git", "--version"] }],' : ''} ${command} };`,
+    });
+    const args = {
+      cwd: root,
+      taskFile: workItem,
+      name: 'ss-demo-feature',
+      yes: true,
+      quiet: true,
+      heartbeatMinutes: 0,
+    };
+    const logs = [];
+    const progress = new PassThrough();
+    progress.on('data', (chunk) => logs.push(chunk.toString()));
+    const runLoopQuietly = () => withProgressOutput(progress, () => runLoop({ args }));
+    const resume = `aloop --resume --name ss-demo-feature${phase === 'setup' ? '' : ` --from ${phase}`}`;
+    const verifyFailure = (message) => {
+      assert.ok(message.includes(`${phase} failed: network connection lost`), message);
+      assert.ok(message.includes(resume), message);
+    };
+    const run = async () => {
+      if (phase === 'gate') verifyFailure((await runLoopQuietly()).stalled.reason);
+      else
+        await assert.rejects(runLoopQuietly(), (error) => {
+          assert.ok(error instanceof Error);
+          verifyFailure(error.message);
+          return true;
+        });
+    };
+    if (phase === 'implement') {
+      const watch = watchRuns({ repos: [root], sleep: run });
+      try {
+        assert.equal((await watch.next()).value.type, 'appeared');
+        const { value: event } = await watch.next();
+        assert.equal(event.type, 'network-lost');
+        assert.equal(event.network.detail, detail);
+      } finally {
+        await watch.return();
+      }
+    } else await run();
+    const runsDir = join(root, '.loop', 'runs');
+    const saved = JSON.parse(await readFile(join(runsDir, 'ss-demo-feature', 'state.json'), 'utf8'));
+    assert.equal(saved.status, 'stalled');
+    assert.equal(saved.network.phase, phase);
+    assert.equal(saved.network.detail, detail);
+    assert.equal(saved.network.restoredAt, null);
+    assert.equal(logs.join('').match(/network: .* lost its connection/g)?.length, 1);
+    for (const command of ['status', 'inspect']) {
+      const display = [];
+      const result = await runCliOperationalCommand(
+        { command, runName: 'ss-demo-feature' },
+        { cwd: root, output: { log: (line) => display.push(line) } },
+      );
+      assert.deepEqual(result.network, saved.network);
+      assert.ok(display.some((line) => line.startsWith('network : lost at ')));
+    }
+  }
+});
 
 async function createBranchWithCommit(root, branch, file, contents) {
   await git(root, 'checkout', '-b', branch);

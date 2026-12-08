@@ -4,6 +4,8 @@
 // from the terminal and prints phase transitions, the structured `log()` lines,
 // and a periodic heartbeat that says whether the run is still moving.
 
+import { formatClock } from './network.mjs';
+
 const DEFAULT_HEARTBEAT_MINUTES = 10;
 const LAST_LINE_LIMIT = 120;
 const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -31,11 +33,6 @@ export function formatDuration(ms) {
   return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
 }
 
-function formatClock(ms) {
-  const date = new Date(ms);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
-
 // A `\r`-redrawn progress bar should read as its latest frame, not every frame.
 function visibleText(line) {
   const pieces = line
@@ -52,7 +49,7 @@ function truncate(text, limit) {
 
 /**
  * @param {{ heartbeatMs: number, output?: { write: (text: string) => any },
- *           now?: () => number,
+ *           now?: () => number, network?: () => { lostAt: string, detail: string, restoredAt: string | null } | null,
  *           setInterval?: (callback: () => void, ms: number) => any,
  *           clearInterval?: (timer: any) => void }} options
  */
@@ -61,6 +58,7 @@ export function createQuietRenderer(options) {
     heartbeatMs,
     output = process.stdout,
     now = Date.now,
+    network = () => null,
     setInterval: startInterval = globalThis.setInterval,
     clearInterval: stopInterval = globalThis.clearInterval,
   } = options;
@@ -84,8 +82,15 @@ export function createQuietRenderer(options) {
   const tick = () => {
     const at = now();
     const last = lastLine || visibleText(pendingLine);
+    const outage = network();
+    const activity =
+      outage && !outage.restoredAt
+        ? ` · network lost ${formatDuration(at - Date.parse(outage.lostAt))} ago (last: ${truncate(outage.detail, LAST_LINE_LIMIT)})`
+        : last
+          ? ` · last: ${truncate(last, LAST_LINE_LIMIT)}`
+          : '';
     write(
-      `[${formatClock(at)}] ${phaseName ?? 'setup'} · ${formatDuration(at - phaseStartedAt)} in phase · ${formatDuration(at - startedAt)} total${last ? ` · last: ${truncate(last, LAST_LINE_LIMIT)}` : ''}`,
+      `[${formatClock(at)}] ${phaseName ?? 'setup'} · ${formatDuration(at - phaseStartedAt)} in phase · ${formatDuration(at - startedAt)} total${activity}`,
     );
   };
 

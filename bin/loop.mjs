@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { formatNetworkStatus } from '../src/network.mjs';
 
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
@@ -498,7 +499,10 @@ export async function watchCommand(args, { cwd = process.cwd(), output = process
       const event = result.value;
       if (
         args.only === 'status' &&
-        (event.type === 'phase' || event.type === 'decision' || event.type.startsWith('evidence-'))
+        (event.type === 'phase' ||
+          event.type === 'decision' ||
+          event.type.startsWith('evidence-') ||
+          event.type.startsWith('network-'))
       ) {
         next = iterator.next();
         continue;
@@ -593,6 +597,7 @@ function printStatus(run, output = console, metrics = null) {
   output.log(`started  : ${run.phaseStartedAt ?? '-'}`);
   output.log(`verdict  : ${run.verdict ?? '-'}`);
   output.log(`gate     : ${run.gateStatus ?? '-'}`);
+  if (run.network) output.log(`network : ${formatNetworkStatus(run.network)}`);
   if (run.evidence) {
     output.log(`evidence : ${run.evidence.outcome}${run.evidence.reason ? ` (${run.evidence.reason})` : ''}`);
     if (run.evidence.outcome === 'none-selected') output.log(`           ${run.evidence.plan.reason}`);

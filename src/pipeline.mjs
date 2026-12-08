@@ -56,6 +56,7 @@ import {
 import { RunState, slugFor } from './state.mjs';
 import { runPhases } from './runner.mjs';
 import { createQuietRenderer, resolveQuiet } from './quiet.mjs';
+import { createNetworkMonitor } from './network.mjs';
 import { createTuiRenderer, tuiEnabled } from './tui.mjs';
 import { formatFindings } from './verdict.mjs';
 import { assertCleanCheckout, planWorktree, resumedWorktree, setupWorktree } from './worktree.mjs';
@@ -204,6 +205,15 @@ async function createSourceSnapshot(ctx) {
 
 async function tee(path, text) {
   await appendFile(path, text);
+}
+
+function networkError(ctx, phase, error) {
+  const reason = ctx.network.failure(phase, ctx.state.data.phaseStartedAt);
+  if (!reason) return error;
+  return Object.assign(new Error(reason, { cause: error }), {
+    ...error,
+    networkStall: { phase, reason },
+  });
 }
 
 function phaseInvocation(phase, ctx, { command, args, cwd, mounts }) {
@@ -415,6 +425,7 @@ async function runGate(phase, ctx) {
     const { display } = normalized;
     log(`  $ ${display}`);
     const commandStarted = performance.now();
+    const network = ctx.network.observe(phase.name, 'gate', ctx.state.data.phaseStartedAt);
     try {
       // Shell-form commands run through a shell on purpose: they are
       // user-authored strings that routinely need quoting, pipes, `&&`, and
@@ -435,8 +446,9 @@ async function runGate(phase, ctx) {
         cwd: commandExecution.policy.mode === 'host' ? ctx.worktree : undefined,
         timeoutMs: ctx.config.timeoutMs,
         activeProcessPath: ctx.activeProcessPath,
-        onOutput: (text) => {
+        onOutput: (text, stream) => {
           writeOutput(text);
+          network.write(text, stream);
           void tee(logFile, text);
         },
       });
@@ -457,6 +469,8 @@ async function runGate(phase, ctx) {
         durationMs: Math.round(performance.now() - started),
         execution: execution.policy,
       };
+    } finally {
+      await network.end();
     }
   }
   return { ok: true, gateReceipts, durationMs: Math.round(performance.now() - started), execution: execution.policy };
@@ -782,21 +796,29 @@ async function runSetup(commands, ctx) {
   for (const normalized of normalizedCommands) {
     const { display } = normalized;
     log(`  $ ${display}`);
+    const network = ctx.network.observe('setup', 'setup', ctx.state.data.phaseStartedAt);
     try {
       const invocation = commandInvocation(normalized, ctx);
       await runCommand(invocation.command, invocation.args, {
         cwd: ctx.worktree,
         timeoutMs: ctx.config.timeoutMs,
         activeProcessPath: ctx.activeProcessPath,
-        onOutput: (text) => {
+        onOutput: (text, stream) => {
           writeOutput(text);
+          network.write(text, stream);
           void tee(logFile, text);
         },
       });
     } catch (error) {
+      await network.end();
       const detail = error.output ?? error.message;
-      throw new Error(`Worktree setup failed for \`${display}\`: ${detail}`, { cause: error });
+      throw networkError(
+        ctx,
+        'setup',
+        new Error(`Worktree setup failed for \`${display}\`: ${detail}`, { cause: error }),
+      );
     }
+    await network.end();
   }
 }
 
@@ -1028,6 +1050,7 @@ async function runAgent(phase, ctx, variables) {
     const refsBefore = artifactOnly ? await ctx.git.refs() : null;
     const statusBefore = artifactOnly ? await ctx.git.status() : null;
     let commandError;
+    const network = ctx.network.observe(phase.name, agent.name, ctx.state.data.phaseStartedAt, agent.name);
     try {
       await runPhaseCommand(execution, {
         cwd: execution.policy.mode === 'host' ? agentCwd : undefined,
@@ -1036,14 +1059,17 @@ async function runAgent(phase, ctx, variables) {
         // Built-in adapters carry prompts on stdin to dodge Windows command shims;
         // a hermetic wrapper forwards stdin to the sandboxed process unchanged.
         input,
-        onOutput: (text, stream) => emit(stream === 'stderr' ? text : renderer.write(text)),
+        onOutput: (text, stream) => {
+          emit(stream === 'stderr' ? text : renderer.write(text));
+          network.write(text, stream);
+        },
       });
     } catch (error) {
       commandError = error;
     } finally {
       // A killed or failed run still has a partial line worth reading.
       emit(renderer.end());
-      await Promise.all(pendingLogWrites);
+      await Promise.all([network.end(), ...pendingLogWrites]);
     }
     if (agent.agent && adapter.agentSupport === 'delegate') {
       agentStatus = renderer.agentInvoked?.(agent.agent) === true ? 'confirmed' : 'unconfirmed';
@@ -1107,6 +1133,7 @@ async function runAgent(phase, ctx, variables) {
       await warn({ code, message: `refs changed outside this run during the phase (ignored): ${names}${more}` });
       warnings.push({ code, refs });
     }
+    if (commandError) commandError = networkError(ctx, phase.name, commandError);
     const manifest = manifestEntry(phase, ctx, {
       inputSha,
       outputSha,
@@ -1138,6 +1165,7 @@ async function runAgent(phase, ctx, variables) {
               command,
               code: commandError.code ?? null,
               timedOut: Boolean(commandError.timedOut),
+              ...(commandError.networkStall ? { reason: commandError.message } : {}),
             },
           }
         : {}),
@@ -1249,6 +1277,17 @@ export async function runLoop(options = {}) {
       runtimes: hermeticRuntimes(config),
     },
   );
+  const network = createNetworkMonitor({
+    name,
+    log,
+    persist: (snapshot) => state.record({ network: snapshot }),
+    resumePhase: (name) =>
+      config.resolvedPhases.find(
+        (phase) =>
+          phase.name === name ||
+          [...(phase.reviewers ?? []), ...(phase.repair ?? [])].some((child) => child.name === name),
+      )?.name ?? name,
+  });
 
   let runStarted = false;
   // Whichever alternate renderer (quiet or TUI) is live; stopped exactly once.
@@ -1451,6 +1490,7 @@ export async function runLoop(options = {}) {
       baseBranch,
       promptDirs: [join(repoRoot, config.promptDir), ...(presetPromptDir ? [presetPromptDir] : [])],
       activeProcessPath: join(state.dir, 'active-command.json'),
+      network,
     };
 
     // Quiet goes in before setup: `npm ci` and friends are the noisiest output
@@ -1459,13 +1499,22 @@ export async function runLoop(options = {}) {
     const quiet = resolveQuiet(args, config);
     const progressOutput = getProgressOutput();
     if (!args.dryRun && quiet.enabled) {
-      activeRenderer = createQuietRenderer({ heartbeatMs: quiet.heartbeatMs, output: progressOutput });
+      activeRenderer = createQuietRenderer({
+        heartbeatMs: quiet.heartbeatMs,
+        output: progressOutput,
+        network: () => network.current(state.data.phaseStartedAt),
+      });
       setRenderer(activeRenderer);
     }
 
-    if ((worktreeCreated || willCreate) && config.setup.length) {
+    const resumeSetup = args.resume && state.data.stalled?.phase === 'setup' && state.data.network?.source === 'setup';
+    if ((worktreeCreated || willCreate || resumeSetup) && config.setup.length) {
       log(`setup     : ${formatCommands(config.setup, 'setup')}`);
-      if (!args.dryRun) await runSetup(config.setup, ctx);
+      if (!args.dryRun) {
+        await state.enterPhase('setup');
+        await runSetup(config.setup, ctx);
+        if (resumeSetup) await state.record({ stalled: null });
+      }
     }
 
     const variables = {
@@ -1583,6 +1632,10 @@ export async function runLoop(options = {}) {
       );
     });
 
+    if (summary.stalled) {
+      const reason = network.failure(summary.stalled.phase, state.data.phaseStartedAt);
+      if (reason) summary.stalled.reason = reason;
+    }
     // Keep the last entered phase and its start time for completed or stalled runs.
     await state.record({
       status: summary.stalled ? 'stalled' : 'completed',
@@ -1597,7 +1650,14 @@ export async function runLoop(options = {}) {
     return summary;
   } catch (error) {
     // A crash also retains the phase that was running for later inspection.
-    if (runStarted && !args.dryRun) await state.record({ status: 'stalled' }).catch(() => {});
+    if (runStarted && !args.dryRun) {
+      await state
+        .record({
+          status: 'stalled',
+          ...(error.networkStall ? { stalled: error.networkStall } : {}),
+        })
+        .catch(() => {});
+    }
     throw error;
   } finally {
     if (activeRenderer) {

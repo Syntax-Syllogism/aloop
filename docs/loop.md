@@ -71,6 +71,7 @@ Quiet mode still prints:
 - the run header;
 - phase banners, prefixed with `[HH:MM]`;
 - status lines such as skips, verdicts, and refusal reasons;
+- network loss and recovery notices from engines, setup, and gates;
 - confirmation prompts;
 - the final summary or stall report, including its output tail.
 
@@ -80,7 +81,16 @@ Every `heartbeatMinutes` (default 10) it adds a heartbeat line. The timer restar
 [14:12] implement · 10m in phase · 10m total · last: Running npm test -- drift
 ```
 
-`last:` is the most recent non-empty output line, with ANSI escapes removed and cut to 120 characters. `--heartbeat 0` (or `heartbeatMinutes: 0`) prints transitions only. Quiet mode disables the TUI on a terminal and is ignored by `--dry-run`.
+`last:` is the most recent non-empty output line, with ANSI escapes removed and cut to 120 characters. During a network problem, the heartbeat instead shows how long the connection has been down and the latest network diagnostic, for example `network lost 8m ago (last: Reconnecting... waiting for network)`. `--heartbeat 0` (or `heartbeatMinutes: 0`) turns off the heartbeat. Quiet mode disables the TUI on a terminal and is ignored by `--dry-run`.
+
+Aloop reports each network incident once, as soon as the first diagnostic appears, in every output mode. Repeated diagnostics during the same incident stay silent. When the command resumes ordinary output on stdout, aloop reports the time to recovery, and a later diagnostic starts a new incident. For example:
+
+```text
+[12:49] ⚠ network: codex lost its connection (Reconnecting... waiting for network). The run keeps waiting.
+[12:52] network: connection restored after 3m 12s
+```
+
+These notices leave the running command and its configured retry policy in control. aloop doesn't retry or pause on a network problem.
 
 Precedence, highest first: `--no-quiet`; `--quiet` or `--heartbeat <min>` (which implies quiet); then the config's `quiet` and `heartbeatMinutes`. Both keys affect display only. They're left out of the run's configuration hash, so toggling them between a run and its `--resume` isn't a configuration change.
 
@@ -140,6 +150,8 @@ aloop metrics --json
 
 Metrics include per-phase and per-run totals, stall rates, rounds to approval, reviewer catch rate, and findings cleared during repair rounds. Aggregates are computed on demand from saved manifests, so there's no rollup file to repair. See [Cost and quality metrics](metrics.md) for the output shape and usage rules.
 
+`aloop status` and `aloop inspect` also show the latest recorded network incident, including its phase, diagnostic, and recovery time when available. JSON output includes a `network` field when an incident was recorded.
+
 ## Resuming
 
 Resume with the saved run identity:
@@ -149,6 +161,8 @@ aloop --name my-spec --resume
 ```
 
 The hint printed when a run stalls always includes the saved `--name`, and includes a task-file path when a real one was supplied. For a task that came from stdin, resume with the name alone.
+
+If an engine, setup command, or gate fails while a network incident is unresolved or within two minutes of the last network diagnostic, the failure names the incident and gives the resume command. Resuming after a setup network failure reruns setup before entering the pipeline.
 
 Before reading stdin or recording new task state, the runner rejects conflicting explicit `--name` or `--task` values. For a saved task-backed run, it also rejects conflicting task-file values. A matching stdin resume reuses the existing `RUN_DIR/task.md` and doesn't read stdin again.
 

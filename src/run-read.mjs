@@ -7,6 +7,7 @@ import { GitFacade } from './git.mjs';
 import { describeJudgeEntry, judgeOutcome } from './judge.mjs';
 import { hashConfig, hashText } from './manifest.mjs';
 import { computeAggregateMetrics, computeRunMetrics, readRunManifests } from './metrics.mjs';
+import { formatNetworkStatus } from './network.mjs';
 import { operationalContext, pathExists } from './operational-context.mjs';
 import { interpolate, withOperatorNote } from './prompts.mjs';
 import { readLock } from './run-lock.mjs';
@@ -57,6 +58,7 @@ export async function getRunStatus(runsDir, name) {
     startedAt: info.startedAt,
     updatedAt: info.updatedAt,
     prUrl: info.prUrl,
+    ...(info.network ? { network: info.network } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
     metrics: info.metrics,
   };
@@ -83,6 +85,7 @@ function getRunStatusFields(info) {
     updatedAt: info.updatedAt,
     taskFile: info.taskFile,
     prUrl: info.prUrl,
+    ...(info.network ? { network: info.network } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
   };
 }
@@ -130,10 +133,15 @@ function printStatus(status) {
   console.log(`phase: ${status.phase ?? '-'}`);
   console.log(`started: ${status.phaseStartedAt ?? '-'}`);
   console.log(`branch: ${status.branch ?? '-'}`);
+  printNetwork(status.network);
   console.log(`duration: ${status.metrics.total.durationMs}ms`);
   console.log(`tokens: ${formatValue(status.metrics.total.tokens)}`);
   console.log(`cost: ${formatValue(status.metrics.total.cost)}`);
   console.log(`reviewer catch rate: ${formatValue(status.metrics.reviewer.catchRate)}`);
+}
+
+function printNetwork(network) {
+  if (network) console.log(`network : ${formatNetworkStatus(network)}`);
 }
 
 function printAggregate(metrics) {
@@ -147,6 +155,7 @@ function printAggregate(metrics) {
 
 function printInspection(result) {
   console.log(`${result.name}: ${result.status}`);
+  printNetwork(result.network);
   for (const phase of result.phases) {
     console.log(`  ${phase.phase}  ${phase.status}  ${phase.durationMs ?? '?'}ms`);
   }
@@ -298,6 +307,7 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
     phaseStartedAt: state.phaseStartedAt ?? null,
     verdict: deriveVerdict(state, phases),
     gateStatus: deriveGateStatus(phases),
+    ...(state.network ? { network: state.network } : {}),
     ...(evidence ? { evidence } : {}),
     ...(evidenceEvents.length ? { evidenceEvents } : {}),
     judge: deriveJudge(phases),
@@ -387,6 +397,7 @@ function watchEvent(type, repoRoot, run, at, from = null, to = null, extra = {})
     branch: run.branch,
     prUrl: run.prUrl,
     ...(run.stalled ? { stalled: run.stalled } : {}),
+    ...(run.network ? { network: run.network } : {}),
     runDir: run.runDir,
     ...extra,
   };
@@ -404,6 +415,17 @@ function evidenceEvents(repoRoot, run, at, seen) {
   return (run.evidenceEvents ?? [])
     .slice(seen)
     .map(({ type, ...details }) => watchEvent(type, repoRoot, run, at, null, null, details));
+}
+
+function* networkEvents(repoRoot, run, at, previous) {
+  const network = run.network;
+  if (!network) return;
+  if (network.lostAt !== previous?.lostAt || network.phase !== previous?.phase || network.source !== previous?.source) {
+    yield watchEvent('network-lost', repoRoot, run, at);
+  }
+  if (network.restoredAt && (network.restoredAt !== previous?.restoredAt || network.lostAt !== previous?.lostAt)) {
+    yield watchEvent('network-restored', repoRoot, run, at);
+  }
 }
 
 /**
@@ -465,6 +487,7 @@ export async function* watchRuns(options) {
             yield watchEvent('appeared', context.repoRoot, run, at);
             yield* decisionEvents(context.repoRoot, run, at, 0);
             yield* evidenceEvents(context.repoRoot, run, at, 0);
+            yield* networkEvents(context.repoRoot, run, at);
           }
           continue;
         }
@@ -475,6 +498,7 @@ export async function* watchRuns(options) {
         }
         yield* decisionEvents(context.repoRoot, run, at, prior.decisions?.length ?? 0);
         yield* evidenceEvents(context.repoRoot, run, at, prior.evidenceEvents?.length ?? 0);
+        yield* networkEvents(context.repoRoot, run, at, prior.network);
       }
       if (initializedRoots.has(context.repoRoot)) {
         for (const [key, run] of priorForRepo) {

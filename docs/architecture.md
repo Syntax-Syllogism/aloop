@@ -42,6 +42,8 @@ The user-facing rules and failure behavior live in the [loop guide](loop.md#phas
 
 `pipeline.mjs` picks at most one alternate renderer per run (quiet wins over the TUI) and stops it before the final `report`, which is always plain text.
 
+`src/network.mjs` detects lost connections in engine, setup, and gate output. `detectNetworkSignal` is pure and matches one pattern table covering Codex, Claude, and generic forms, and it ignores known false positives. `createNetworkMonitor` is fed every output line from each phase command (including the JSON events' string fields). It prints the first notice of an incident, records `state.network`, and supplies the failure reason and the quiet heartbeat's network status. It reports only and never retries or pauses a command.
+
 `src/worktree.mjs` plans and creates worktrees and validates them on resume. It checks a saved worktree through Git instead of quietly substituting another checkout. With `worktrees: false` it instead checks out the run branch in the current checkout: it refuses a dirty checkout on a fresh start, and resumes or switches back to the run branch only when that is safe. See [Isolation and state](loop.md#isolation-and-state) and [Run state and recovery](run-state.md).
 
 ## Static contracts

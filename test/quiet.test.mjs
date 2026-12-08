@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { parseLoopArgs, usage } from '../bin/loop.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { hashConfig } from '../src/manifest.mjs';
+import { createNetworkMonitor, detectNetworkSignal } from '../src/network.mjs';
 import { banner, log, resetRenderer, setRenderer, writeOutput } from '../src/reporter.mjs';
 import { createQuietRenderer, formatDuration, resolveQuiet } from '../src/quiet.mjs';
 
@@ -46,12 +47,13 @@ function fakeTimers() {
   };
 }
 
-function quietFixture(heartbeatMs = 10 * MINUTE) {
+function quietFixture(heartbeatMs = 10 * MINUTE, network) {
   const output = fakeOutput();
   const clock = fakeClock();
   const timers = fakeTimers();
   const renderer = createQuietRenderer({
     heartbeatMs,
+    network,
     output,
     now: clock.now,
     setInterval: timers.setInterval,
@@ -59,6 +61,101 @@ function quietFixture(heartbeatMs = 10 * MINUTE) {
   });
   return { output, clock, timers, renderer };
 }
+
+test('network detector recognizes engine and command diagnostics', () => {
+  for (const line of [
+    'ERROR: Reconnecting... waiting for network',
+    'ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown',
+    'ERROR codex_models_manager::manager: failed to refresh available models: Connection failed: error sending request',
+    'warning: Falling back from WebSockets to HTTPS transport. stream disconnected before completion: No such host is known. (os error 11001)',
+    'No such host is known.',
+    '(os error 11001)',
+    'stream disconnected before completion',
+  ])
+    assert.deepEqual(detectNetworkSignal(line, 'codex'), { kind: 'lost', detail: line });
+  assert.equal(detectNetworkSignal('ERROR: Reconnecting... 2/5', 'codex').kind, 'retrying');
+  assert.equal(
+    detectNetworkSignal(
+      'failed to refresh available models: stream disconnected before completion: failed to decode models response: unknown variant',
+      'codex',
+    ),
+    null,
+  );
+  for (const line of [
+    'API Error: Connection error',
+    'API Error: Request timed out',
+    'Unable to connect to API',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'fetch failed',
+  ])
+    assert.deepEqual(detectNetworkSignal(line, 'claude'), { kind: 'lost', detail: line });
+  for (const line of [
+    'getaddrinfo ENOTFOUND',
+    'EAI_AGAIN',
+    'fatal: Could not resolve host',
+    'npm ERR! network',
+    'npm error network',
+  ]) {
+    assert.deepEqual(detectNetworkSignal(line), { kind: 'lost', detail: line });
+  }
+  assert.equal(detectNetworkSignal('patched the tests', 'codex'), null);
+});
+
+test('quiet network notices deduplicate, take over the heartbeat, then re-arm after recovery', async () => {
+  const startedAt = 'phase start';
+  const { output, clock, timers, renderer } = quietFixture(undefined, () => monitor.current(startedAt));
+  const snapshots = [];
+  const monitor = createNetworkMonitor({
+    name: 'demo',
+    now: clock.now,
+    log: renderer.log,
+    persist: (snapshot) => snapshots.push(snapshot),
+  });
+  const command = monitor.observe('implement', 'claude', startedAt, 'claude');
+  renderer.banner('implement');
+  renderer.output('unrelated output\n');
+  command.write('{"type":"result","is_error":true,"errors":["API Error: Connec', 'stdout');
+  assert.equal(output.lines().length, 1);
+  command.write('tion error"]}\n', 'stdout');
+  assert.match(output.lines().at(-1), /^\[14:02\].*network: claude lost.*API Error: Connection error/);
+  command.write('API Error: Request timed out\n', 'stderr');
+  command.write('other diagnostic\n', 'stderr');
+  assert.equal(output.lines().length, 2);
+  clock.advance(3 * MINUTE + 12_000);
+  timers.tick();
+  assert.match(output.lines().at(-1), /network lost 3m ago \(last: API Error: Request timed out\)$/);
+  assert.doesNotMatch(output.lines().at(-1), /unrelated output/);
+  command.write('{"type":"assistant","message":{"content":[{"type":"text","text":"Working again"}]}}\n', 'stdout');
+  assert.equal(output.lines().at(-1), '[14:05] network: connection restored after 3m 12s');
+  command.write('still working\n', 'stdout');
+  assert.equal(output.lines().length, 4);
+  command.write('Unable to connect to API', 'stderr');
+  await command.end();
+  assert.match(output.lines().at(-1), /network: claude lost its connection/);
+  assert.equal(snapshots.length, 3);
+  assert.ok(snapshots[1].restoredAt);
+  assert.equal(snapshots[2].restoredAt, null);
+  assert.equal(monitor.current('next phase'), null);
+  renderer.stop();
+});
+
+test('network failures retain recently recovered signals for two minutes', async () => {
+  const clock = fakeClock();
+  const monitor = createNetworkMonitor({ name: 'demo', now: clock.now, log() {}, persist() {} });
+  const command = monitor.observe('gate', 'gate', 'start');
+  command.write('npm error network\n', 'stderr');
+  command.write('resumed output\n', 'stdout');
+  await command.end();
+  clock.advance(2 * MINUTE);
+  assert.match(monitor.failure('gate', 'start'), /gate failed: network connection lost.*--from gate/);
+  assert.equal(monitor.failure('gate', 'next invocation'), null);
+  clock.advance(1);
+  assert.equal(monitor.failure('gate', 'start'), null);
+});
 
 test('quiet renderer drops raw output but prints banners and log lines', () => {
   const { output, renderer } = quietFixture();

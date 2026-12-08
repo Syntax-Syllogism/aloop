@@ -45,7 +45,7 @@ aloop watch --initial --repo .
 
 - Positional run names limit events to matching run slugs.
 - `--repo` can be repeated and defaults to the current directory. `--config` applies to each repository.
-- `--only status` hides phase-only, `decision`, and evidence events.
+- `--only status` hides phase-only, `decision`, evidence, and network events.
 - `--initial` writes a `snapshot` event for every run found on the first poll. Snapshots don't end `--once` or reset its idle timeout.
 
 Every line has a `type` and a UTC `at` timestamp:
@@ -61,6 +61,8 @@ Every line has a `type` and a UTC `at` timestamp:
 | `evidence-started`           | The evidence phase began                               | `null`                    |
 | `evidence-scenario-finished` | A selected scenario produced a receipt                 | `null`                    |
 | `evidence-finished`          | The phase recorded its overall evidence result         | `null`                    |
+| `network-lost`               | A new network incident was detected                    | `null`                    |
+| `network-restored`           | Normal command output resumed after a network incident | `null`                    |
 | `timeout`                    | The idle timeout elapsed                               | Not applicable            |
 
 Run events include `repo`, `name`, `status`, `currentPhase`, `phaseStartedAt`, `verdict`, `gateStatus`, `branch`, `prUrl`, and `runDir`. A stalled run includes only its phase and a reason cut to 300 characters. A timeout line includes `idleMs`.
@@ -72,6 +74,7 @@ Details worth knowing:
 - Evidence events add `approvedSha`. A scenario event includes `receipt` and
   the final event includes `evidence`. The events are read from the saved
   manifest even if the phase finishes between polls. See [Evidence scenarios](evidence.md).
+- Any event for a run with a recorded network incident carries the latest incident in `network`. Network events are emitted for it, and if that incident starts and recovers between polls, watch emits both events from its saved timestamps.
 - Reviewers and repair phases appear under their own names, including moves back to review or gate on later attempts.
 - A phase that starts and finishes between polls may be missed. A change to `phaseStartedAt` alone emits nothing.
 - Runs created before phase entries were recorded report the last non-skipped manifest phase (completed or stalled), with a null `phaseStartedAt`.

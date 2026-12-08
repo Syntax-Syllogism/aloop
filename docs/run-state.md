@@ -16,6 +16,7 @@ Every real run saves durable artefacts in `.loop/runs/<slug>/` in the source rep
 - cached repeated-blocker `judgements` keyed by verdict phase and round, including the reviewed SHA and decision;
 - `unresolvedFindings` when an operator selected the recorded repeated-blockers override;
 - the resolved branch and worktree;
+- the latest network incident (`network`: phase, source, `lostAt`, `lastSignalAt`, `restoredAt`, and the diagnostic), which `aloop status`, `inspect`, and `watch` report;
 - the chosen prompt preset and the directory its paths were resolved from;
 - anything else needed to resume the same run.
 
