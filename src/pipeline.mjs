@@ -28,6 +28,7 @@ import {
   latestEvidence,
   normalizeEvidencePlan,
 } from './evidence.mjs';
+import { buildEngineFailure } from './failure.mjs';
 import { classifyRefChanges, GitFacade } from './git.mjs';
 import {
   hermeticEnvironment,
@@ -1050,6 +1051,7 @@ async function runAgent(phase, ctx, variables) {
     const refsBefore = artifactOnly ? await ctx.git.refs() : null;
     const statusBefore = artifactOnly ? await ctx.git.status() : null;
     let commandError;
+    let stderrSeen = '';
     const network = ctx.network.observe(phase.name, agent.name, ctx.state.data.phaseStartedAt, agent.name);
     try {
       await runPhaseCommand(execution, {
@@ -1060,6 +1062,8 @@ async function runAgent(phase, ctx, variables) {
         // a hermetic wrapper forwards stdin to the sandboxed process unchanged.
         input,
         onOutput: (text, stream) => {
+          // Only the tail is kept, to explain a failed exit.
+          if (stream === 'stderr') stderrSeen = (stderrSeen + text).slice(-16384);
           emit(stream === 'stderr' ? text : renderer.write(text));
           network.write(text, stream);
         },
@@ -1077,6 +1081,7 @@ async function runAgent(phase, ctx, variables) {
         await warn(agentDiagnostic('agent-unconfirmed', phase.name, agent.name, agent.agent));
     }
     const usage = renderer.usage?.() ?? adapter.usage?.() ?? null;
+    const engineFailure = commandError ? buildEngineFailure(renderer.failure?.(), stderrSeen) : null;
 
     // Codex's Windows sandbox may prevent an otherwise successful writer from
     // creating the linked worktree's index.lock. For adapters that declare
@@ -1166,6 +1171,7 @@ async function runAgent(phase, ctx, variables) {
               code: commandError.code ?? null,
               timedOut: Boolean(commandError.timedOut),
               ...(commandError.networkStall ? { reason: commandError.message } : {}),
+              ...(engineFailure ? { engine: engineFailure } : {}),
             },
           }
         : {}),

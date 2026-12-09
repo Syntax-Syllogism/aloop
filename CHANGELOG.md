@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-09
+
+### Added
+
+- Record why an agent engine failed. A stalled agent entry's `failure.engine` now keeps the Claude result event (subtype, `is_error`, turn count, truncated result text, `terminal_reason`, permission-denial count and tool names, errors) and a redacted stderr tail, and `aloop status` and `aloop inspect` print a one-line `cause`
+
 ## [0.14.1] - 2026-12-08
 
 ### Added

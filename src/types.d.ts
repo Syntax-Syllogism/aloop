@@ -127,6 +127,8 @@ export interface Renderer {
   write(text: string): string;
   end(): string;
   usage?: () => Usage | undefined;
+  /** Condensed final result event of a failed engine run (see `src/failure.mjs`). */
+  failure?: () => Record<string, unknown> | null;
 }
 
 export interface Engine extends Agent {}

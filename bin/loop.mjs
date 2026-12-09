@@ -597,6 +597,7 @@ function printStatus(run, output = console, metrics = null) {
   output.log(`started  : ${run.phaseStartedAt ?? '-'}`);
   output.log(`verdict  : ${run.verdict ?? '-'}`);
   output.log(`gate     : ${run.gateStatus ?? '-'}`);
+  if (run.failureCause) output.log(`cause    : ${run.failureCause}`);
   if (run.network) output.log(`network : ${formatNetworkStatus(run.network)}`);
   if (run.evidence) {
     output.log(`evidence : ${run.evidence.outcome}${run.evidence.reason ? ` (${run.evidence.reason})` : ''}`);

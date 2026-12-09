@@ -10,6 +10,7 @@ import { computeAggregateMetrics, computeRunMetrics, readRunManifests } from './
 import { formatNetworkStatus } from './network.mjs';
 import { operationalContext, pathExists } from './operational-context.mjs';
 import { interpolate, withOperatorNote } from './prompts.mjs';
+import { formatEngineFailure } from './failure.mjs';
 import { readLock } from './run-lock.mjs';
 import { slugFor } from './state.mjs';
 
@@ -320,6 +321,9 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
             reason: typeof stalled.reason === 'string' ? stalled.reason.slice(0, 300) : '',
           }
         : null,
+    // Why the latest stalled agent phase failed, when its engine recorded a cause.
+    failureCause:
+      status === 'stalled' ? formatEngineFailure(latestEntry(phases, (entry) => entry.status === 'stalled')) : null,
     runDir,
     lock: {
       present: lock.present,

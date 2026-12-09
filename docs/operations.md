@@ -20,8 +20,8 @@ aloop inspect my-spec
 ```
 
 - `list` shows saved runs, newest first: name, derived status, current phase, branch, update time, and the pull-request URL if one was recorded.
-- `status` prints the same summary for one run, including when the current phase started.
-- `inspect` adds the run directory. In JSON mode it includes the full saved state and manifest. In human mode it prints per-phase evidence: input and output SHAs, prompt and configuration hashes, engine, verdicts, gate receipts, and artifact paths.
+- `status` prints the same summary for one run, including when the current phase started. When the latest stalled agent phase recorded a cause, it adds a `cause` line, for example `cause    : claude exited 1: is_error, subtype=success, 15 permission denials (Bash)`. JSON output carries it as `failureCause`.
+- `inspect` adds the run directory. In JSON mode it includes the full saved state and manifest. In human mode it prints per-phase evidence: input and output SHAs, prompt and configuration hashes, engine, verdicts, gate receipts, the full `failure` object (including `failure.engine` and the stderr tail), and artifact paths.
 
 The derived status is one of `running`, `interrupted`, `completed`, `stalled`, `cancelled`, or `unknown`.
 

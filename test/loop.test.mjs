@@ -3938,7 +3938,9 @@ test('a failing implementation agent writes a stalled manifest entry before reje
   assert.match(entry.promptHash, /^[0-9a-f]{64}$/);
   assert.match(entry.configHash, /^[0-9a-f]{64}$/);
   assert.deepEqual(entry.engine, { name: 'claude' });
-  assert.deepEqual(entry.failure, { command: 'claude', code: 7, timedOut: false });
+  assert.equal(entry.failure.code, 7);
+  assert.equal(entry.failure.command, 'claude');
+  assert.equal(entry.failure.timedOut, false);
   await readFile(join(runDir, 'implement.log'));
 });
 
@@ -3970,7 +3972,12 @@ test('a failing verdict agent writes a stalled manifest entry before rejecting',
   assert.equal(entry.phase, 'review');
   assert.equal(entry.role, 'verdict');
   assert.equal(entry.status, 'stalled');
-  assert.deepEqual(entry.failure, { command: 'claude', code: 9, timedOut: false });
+  assert.deepEqual(entry.failure, {
+    command: 'claude',
+    code: 9,
+    timedOut: false,
+    engine: { stderrTail: 'review failed' },
+  });
   await readFile(join(runDir, 'review.log'));
 });
 

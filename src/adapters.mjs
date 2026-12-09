@@ -25,6 +25,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from './command.mjs';
+import { summarizeClaudeResult } from './failure.mjs';
 
 /** Fields worth showing for a tool call, most specific first. */
 const toolSummaryFields = ['command', 'file_path', 'pattern', 'path', 'url', 'description', 'prompt'];
@@ -249,10 +250,17 @@ export function renderGeminiEvent(event) {
  * Chunks split mid-line, so the tail is held until its newline arrives. A line
  * that is not JSON passes through untouched — that is how a vendor warning
  * printed alongside the stream still reaches the log.
+ *
+ * `summarizeResult`, when given, condenses the final result event so a failed
+ * exit can record why; it is exposed through `failure()`.
  */
-export function createJsonlRenderer(renderEvent) {
+export function createJsonlRenderer(
+  renderEvent,
+  { summarizeResult } = /** @type {{summarizeResult?: (event: any) => object | null}} */ ({}),
+) {
   let pending = '';
   let usage = null;
+  let failure = null;
   const recordUsage = (event) => {
     if (!event || typeof event !== 'object') return;
     // Gemini reports token counts under `stats` rather than `usage`; check it
@@ -290,6 +298,7 @@ export function createJsonlRenderer(renderEvent) {
     try {
       const event = JSON.parse(line);
       recordUsage(event);
+      failure = summarizeResult?.(event) ?? failure;
       return renderEvent(event);
     } catch {
       return `${line}\n`;
@@ -309,6 +318,10 @@ export function createJsonlRenderer(renderEvent) {
     },
     usage() {
       return usage;
+    },
+    /** The adapter's condensed final result event, kept to explain a failed exit. */
+    failure() {
+      return failure;
     },
   };
 }
@@ -359,7 +372,7 @@ const claudeAdapter = {
     for (const dir of addDirs) args.push('--add-dir', dir);
     return promptOverStdin('claude', args, prompt);
   },
-  createRenderer: () => createJsonlRenderer(renderClaudeEvent),
+  createRenderer: () => createJsonlRenderer(renderClaudeEvent, { summarizeResult: summarizeClaudeResult }),
 };
 
 /** @type {Adapter} */
