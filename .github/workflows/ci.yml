@@ -51,7 +51,7 @@ jobs:
 
       - name: Upload failed CLI scenario evidence
         if: failure() && steps.e2e.outcome == 'failure'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-linux
           include-hidden-files: true
@@ -121,7 +121,7 @@ jobs:
 
       - name: Upload failed CLI scenario evidence
         if: failure() && steps.e2e.outcome == 'failure'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-windows-native
           include-hidden-files: true
