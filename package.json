@@ -65,7 +65,7 @@
     "markdownlint-cli2": "^0.24.0",
     "postject": "^1.0.0-alpha.6",
     "prettier": "^3.9.9",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
     "smol-toml": "^1.9.1"
