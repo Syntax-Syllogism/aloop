@@ -1,9 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
-import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, join } from 'node:path';
+import { appendFile, copyFile, link, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, waitForFile, writeJson } from './fake-agent.mjs';
 import { promisify } from 'node:util';
+import { resolveWindowsExecutable } from '../../src/command.mjs';
+import { stubDispatch } from './sea.mjs';
 
 const exec = promisify(execFile);
 
@@ -14,6 +16,32 @@ const ghStub = fileURLToPath(new URL('gh-stub.mjs', import.meta.url));
 const gitStub = fileURLToPath(new URL('git-stub.mjs', import.meta.url));
 const fixtureUrl = 'https://github.com/aloop-fixtures/local.git';
 const quote = (path) => "'" + path.replaceAll("'", "'\\''") + "'";
+const windows = process.platform === 'win32';
+
+export async function whichReal(name, env, cwd) {
+  if (windows) return resolveWindowsExecutable(name, env);
+  return (await exec('sh', ['-c', 'command -v "$1"', 'sh', name], { env, cwd })).stdout.trim();
+}
+
+export function gitForWindowsLauncher(git, env) {
+  const bin = dirname(git);
+  if (basename(bin).toLowerCase() !== 'bin' || !/^(mingw32|mingw64|clangarm64)$/i.test(basename(dirname(bin)))) {
+    return git;
+  }
+  // The Git for Windows launcher makes its bundled shell available to Git's
+  // local upload-pack and receive-pack subprocesses without adding it to aloop's PATH.
+  return resolveWindowsExecutable(join(bin, '..', '..', 'cmd', 'git.exe'), env) ?? git;
+}
+
+function normalizeWindowsPathKeys(env) {
+  for (const key of ['PATH', 'PATHEXT']) {
+    const value = process.env[key];
+    for (const candidate of Object.keys(env)) {
+      if (candidate.toUpperCase() === key) delete env[candidate];
+    }
+    if (value !== undefined) env[key] = value;
+  }
+}
 
 export const phases = ['implement', 'docs', 'gate', 'review', 'address', 'pr-description', 'publish'];
 export const implementation = { write: { 'greet.js': "module.exports = () => 'hello';\n" }, commit: 'feat: greet' };
@@ -26,8 +54,9 @@ const defaultScript = {
   'pr-description': [description],
 };
 
-export async function makeFixture(root, { files = {}, config = {}, script = {}, scripts = {} } = {}) {
-  const cwd = join(await realpath(root), 'repo');
+export async function makeFixture(root, { files = {}, config = {}, script = {}, scripts = {} } = {}, stubBinaries) {
+  root = await realpath(root);
+  const cwd = join(root, 'repo');
   const homeDir = join(root, 'home');
   const binDir = join(root, 'bin');
   const bare = join(root, 'remote.git');
@@ -38,25 +67,32 @@ export async function makeFixture(root, { files = {}, config = {}, script = {}, 
   const env = { ...process.env };
   for (const name of Object.keys(env)) {
     if (
-      /^(GIT_|ALOOP_|BASH_ENV$|ENV$|NODE_OPTIONS$|GH_TOKEN$|GITHUB_TOKEN$|GH_ENTERPRISE_TOKEN$|GITHUB_ENTERPRISE_TOKEN$)/i.test(
+      /^(GIT_|ALOOP_|E2E_|BASH_ENV$|ENV$|NODE_OPTIONS$|GH_TOKEN$|GITHUB_TOKEN$|GH_ENTERPRISE_TOKEN$|GITHUB_ENTERPRISE_TOKEN$)/i.test(
         name,
       )
     ) {
       delete env[name];
     }
   }
-  const realGit = (await exec('sh', ['-c', 'command -v git'], { env })).stdout.trim();
+  if (windows) normalizeWindowsPathKeys(env);
+  const gitOnPath = await whichReal('git', env);
+  if (!gitOnPath) throw new Error('Git is required on PATH to set up the fixture');
+  const realGit = windows ? gitForWindowsLauncher(gitOnPath, env) : gitOnPath;
   Object.assign(env, {
     HOME: homeDir,
+    ...(windows ? { USERPROFILE: homeDir } : {}),
     XDG_CONFIG_HOME: join(homeDir, '.config'),
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null',
     GIT_ALLOW_PROTOCOL: 'file',
     GIT_AUTHOR_NAME: 'Aloop Fixture',
     GIT_AUTHOR_EMAIL: 'fixture@example.com',
     GIT_COMMITTER_NAME: 'Aloop Fixture',
     GIT_COMMITTER_EMAIL: 'fixture@example.com',
-    PATH: [binDir, dirname(process.execPath), env.PATH].join(delimiter),
+    PATH: [binDir, env.PATH, dirname(process.execPath)].join(delimiter),
+    E2E_NODE: process.execPath,
+    E2E_GIT_STUB: gitStub,
+    E2E_GH_STUB: ghStub,
     E2E_REAL_GIT: realGit,
     E2E_REMOTE: bare,
     E2E_GH_LOG: ghLog,
@@ -64,31 +100,27 @@ export async function makeFixture(root, { files = {}, config = {}, script = {}, 
   });
   const git = async (directory, ...args) => (await exec(realGit, args, { cwd: directory, env })).stdout.trim();
 
-  await writeFile(
-    join(binDir, 'gh'),
-    `#!/bin/sh
-exec ${quote(process.execPath)} ${quote(ghStub)} "$@"
+  for (const tool of ['git', 'gh']) {
+    if (windows) {
+      const source = join(stubBinaries, `${tool}.exe`);
+      const destination = join(binDir, `${tool}.exe`);
+      await link(source, destination).catch(() => copyFile(source, destination));
+    } else {
+      await writeFile(
+        join(binDir, tool),
+        `#!/bin/sh
+E2E_STUB_TOOL=${tool} exec ${quote(process.execPath)} ${quote(stubDispatch)} "$@"
 `,
-    { mode: 0o755 },
-  );
-  // Only repository discovery sees a GitHub URL. All Git operations use the
-  // real binary and the local bare remote, with other protocols disabled.
-  await writeFile(
-    join(binDir, 'git'),
-    `#!/bin/sh
-if [ "$*" = "remote get-url origin" ]; then
-  printf '%s\\n' "$E2E_REMOTE_URL"
-  exit 0
-fi
-if [ "$*" = "status --porcelain" ] && [ -n "$E2E_INTERRUPT_MARKER" ] && [ -f "$E2E_INTERRUPT_MARKER.armed" ]; then
-  ${quote(process.execPath)} ${quote(gitStub)} "$PPID"
-fi
-exec "$E2E_REAL_GIT" "$@"
-`,
-    { mode: 0o755 },
-  );
-  const gh = (await exec('sh', ['-c', 'command -v gh'], { cwd, env })).stdout.trim();
-  if (gh !== join(binDir, 'gh')) throw new Error(`Expected local gh stub, resolved ${gh}`);
+        { mode: 0o755 },
+      );
+    }
+  }
+  const gh = await whichReal('gh', env, cwd);
+  const expectedGh = join(binDir, windows ? 'gh.exe' : 'gh');
+  const foundStub = windows
+    ? gh && (await realpath(gh)).toLowerCase() === (await realpath(expectedGh)).toLowerCase()
+    : gh === expectedGh;
+  if (!foundStub) throw new Error(`Expected local gh stub, resolved ${gh}`);
 
   const scriptPaths = {};
   for (const [name, steps] of Object.entries({ default: script, ...scripts })) {
@@ -98,6 +130,7 @@ exec "$E2E_REAL_GIT" "$@"
   }
 
   await git(cwd, 'init', '-b', 'master', '--template=');
+  if (windows) await git(cwd, 'config', 'core.longpaths', 'true');
   for (const [name, contents] of Object.entries({
     'greet.js': "module.exports = () => 'TODO';\n",
     'gate-check.js': 'if (require("./greet.js")() !== "hello") process.exit(1);\n',
@@ -186,6 +219,7 @@ async function runCli(args, { cwd, env, interruptAt = undefined }) {
   const child = spawn(process.execPath, [cli, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
+  let killedByHarness = false;
   child.stdout.setEncoding('utf8').on('data', (data) => {
     stdout += data;
   });
@@ -194,13 +228,13 @@ async function runCli(args, { cwd, env, interruptAt = undefined }) {
   });
   const closed = new Promise((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', (code, signal) => resolve({ args, code, signal, stdout, stderr }));
+    child.once('close', (code, signal) => resolve({ args, code, signal, killedByHarness, stdout, stderr }));
   });
   if (interruptAt) {
     const reached = await Promise.race([waitForFile(interruptAt).then(() => true), closed.then(() => false)]).catch(
       () => false,
     );
-    if (reached) child.kill('SIGKILL');
+    if (reached) killedByHarness = child.kill('SIGKILL');
   }
   return closed;
 }

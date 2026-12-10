@@ -1,10 +1,12 @@
 /** @typedef {import('./types.js').Summary} Summary */
 
 import { execFile } from 'node:child_process';
-import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { commandInvocation, runCommand } from './command.mjs';
+import { loadConfig, normalizeCommandEntry } from './config.mjs';
 import { computeRunMetrics, readRunManifest } from './metrics.mjs';
 import { runLoop } from './pipeline.mjs';
 
@@ -21,7 +23,7 @@ const exec = promisify(execFile);
  * @property {Record<string, string>} [files] - initial repo contents, relative to the fixture root
  * @property {string} [task] - inline task text written to the run's task file
  * @property {string[]} [gate] - visible gate commands (what the loop enforces)
- * @property {string[]} [heldOutCheck] - hidden verification commands run after approval
+ * @property {import('./types.js').CommandEntry[]} [heldOutCheck] - hidden verification commands run after approval
  * @property {string[]} [phases] - phase list override (default: implement, gate, review)
  */
 
@@ -52,10 +54,14 @@ async function writeTaskFiles(root, files) {
   }
 }
 
-async function runShellChecks(cwd, commands) {
-  for (const command of commands ?? []) {
+async function runShellChecks(cwd, commands, shell) {
+  for (const [index, entry] of commands.entries()) {
     try {
-      await exec('sh', ['-c', command], { cwd });
+      const { command, args } = commandInvocation(
+        normalizeCommandEntry(entry, { label: 'heldOutCheck', index }),
+        shell,
+      );
+      await runCommand(command, args, { cwd });
     } catch {
       return false;
     }
@@ -109,12 +115,11 @@ export async function runEvalCell({ task, config, baseDir }) {
   await writeFile(configPath, resolveConfigSource(task, config));
   await writeFile(taskFile, task.task ?? '');
 
+  const args = { taskFile, config: configPath, cwd: root, name: task.id, yes: true, ...(config.runArgs ?? {}) };
   let summary = null;
   let error = null;
   try {
-    summary = await runLoop({
-      args: { taskFile, config: configPath, cwd: root, name: task.id, yes: true, ...(config.runArgs ?? {}) },
-    });
+    summary = await runLoop({ args });
   } catch (caught) {
     error = caught;
   }
@@ -123,9 +128,13 @@ export async function runEvalCell({ task, config, baseDir }) {
   const manifest = summary ? await readRunManifest(summary.runDir) : null;
   const metrics = manifest ? computeRunMetrics(manifest) : null;
 
+  const snapshotPath = summary ? join(summary.runDir, 'snapshot.json') : null;
   let escapedDefect = null;
   if (completed && task.heldOutCheck?.length) {
-    escapedDefect = !(await runShellChecks(summary.worktree, task.heldOutCheck));
+    const shell = config.runArgs?.dryRun
+      ? (await loadConfig(root, {}, resolve(args.cwd, args.config))).shell
+      : JSON.parse(await readFile(snapshotPath, 'utf8')).resolvedConfig.shell;
+    escapedDefect = !(await runShellChecks(summary.worktree, task.heldOutCheck, shell));
   }
 
   const approvedSha = completed ? await git(summary.worktree, 'rev-parse', 'HEAD').catch(() => null) : null;
@@ -141,7 +150,7 @@ export async function runEvalCell({ task, config, baseDir }) {
     durationMs: metrics?.total.durationMs ?? null,
     approvedSha,
     runDir: summary?.runDir ?? null,
-    snapshotPath: summary ? join(summary.runDir, 'snapshot.json') : null,
+    snapshotPath,
     error: error ? error.message : null,
   };
 }

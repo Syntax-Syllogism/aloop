@@ -10,6 +10,7 @@ export async function run(h) {
   const published = join(h.root, 'other-run-finished');
   // Change refs while the other run is still reviewing.
   const fixture = await h.fixture({
+    config: { timeoutMs: 120_000 },
     scripts: {
       slow: { review: [{ ...approval, started: reviewing, waitFor: published }] },
       fast: { implement: [{ ...implementation, waitFor: reviewing }] },
@@ -23,7 +24,7 @@ export async function run(h) {
     'Both runs complete',
     results.every(({ code }) => code === 0) && states.every(({ status }) => status === 'completed'),
     states
-      .map(({ stalled }) => stalled?.reason)
+      .map(({ stalled }, index) => stalled?.reason ?? results[index].stderr)
       .filter(Boolean)
       .join('\n'),
   );

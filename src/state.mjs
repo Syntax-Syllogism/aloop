@@ -2,7 +2,7 @@
 /** @typedef {import('./types.js').ManifestEntry} ManifestEntry */
 
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertConfiguredRuntime, removeHermeticContainer } from './hermetic.mjs';
@@ -79,7 +79,7 @@ async function publishLock(lockPath, lockToken, contents) {
 export function slugFor(input) {
   if (!input) return '';
   return input
-    .split('/')
+    .split(/[\\/]/)
     .at(-1)
     .replace(/\.(md|txt|markdown)$/i, '')
     .replace(/[^a-zA-Z0-9]+/g, '-')
@@ -180,6 +180,7 @@ export class RunState {
     const path = join(dir, 'lock');
     const lockToken = { pid: process.pid, startedAt: new Date().toISOString(), runId, token: randomUUID() };
     const contents = `${JSON.stringify(lockToken, null, 2)}\n`;
+    let retryPermissionError = process.platform === 'win32';
     while (true) {
       try {
         await publishLock(path, lockToken, contents);
@@ -192,10 +193,15 @@ export class RunState {
         // crashes with "EPERM: operation not permitted, rename". Treat those as
         // contention too, but only when the lock path is actually present, so a
         // genuine permission failure still surfaces instead of spinning here.
-        const contended =
-          ['EEXIST', 'ENOTEMPTY'].includes(error.code) ||
-          (['EPERM', 'EACCES'].includes(error.code) && (await pathExists(path)));
-        if (!contended) throw error;
+        const permissionError = ['EPERM', 'EACCES'].includes(error.code);
+        const contended = ['EEXIST', 'ENOTEMPTY'].includes(error.code) || (permissionError && (await pathExists(path)));
+        if (!contended) {
+          // A contender may have removed the empty directory since rename
+          // failed. Retry once so a genuine permission failure still surfaces.
+          if (!permissionError || !retryPermissionError) throw error;
+          retryPermissionError = false;
+          continue;
+        }
       }
 
       let existing;
@@ -206,14 +212,16 @@ export class RunState {
         throw readError;
       }
       if (!existing) {
-        const abandonedPath = `${path}.abandoned-${lockToken.token}`;
+        // A contender may have published a new owner after our read. Removing
+        // only an empty directory keeps that new lock intact.
         try {
-          await rename(path, abandonedPath);
-        } catch (renameError) {
-          if (renameError.code === 'ENOENT') continue;
-          throw renameError;
+          await rmdir(path);
+        } catch (error) {
+          if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) {
+            if (!['EPERM', 'EACCES'].includes(error.code) || !retryPermissionError) throw error;
+            retryPermissionError = false;
+          }
         }
-        await rm(abandonedPath, { recursive: true, force: true });
         continue;
       }
       if (isProcessAlive(existing.pid)) {
@@ -229,19 +237,11 @@ export class RunState {
         );
       }
 
-      try {
-        await rename(existing.path, lockOwnerPath(path, lockToken));
-      } catch (renameError) {
-        if (renameError.code === 'ENOENT') continue;
-        throw renameError;
-      }
-      try {
-        await atomicWrite(lockOwnerPath(path, lockToken), contents);
-        break;
-      } catch (writeError) {
-        await RunState.releaseLock(dir, lockToken);
-        throw writeError;
-      }
+      // On Windows two contenders can both rename an open stale owner.
+      // Remove only the stale owner by name and compete to publish a new
+      // non-empty lock directory through the normal acquisition path.
+      await rm(`${existing.path}.tmp`, { force: true });
+      await rm(existing.path, { force: true });
     }
     try {
       await RunState.recoverCommand(dir, runtimes);

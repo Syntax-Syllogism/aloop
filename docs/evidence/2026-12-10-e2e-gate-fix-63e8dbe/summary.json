@@ -1,0 +1,27 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "gate-fix",
+  "startedAt": "2026-12-10T09:09:28.958Z",
+  "finishedAt": "2026-12-10T09:09:44.605Z",
+  "commit": "63e8dbee982ec1574e1b97af659043f40d84422a",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Run completes",
+      "outcome": "passed"
+    },
+    {
+      "name": "Initial gate failure is recorded",
+      "outcome": "passed"
+    },
+    {
+      "name": "Gate repair completed once",
+      "outcome": "passed"
+    },
+    {
+      "name": "Passing gate receipt attests the repaired HEAD",
+      "outcome": "passed"
+    }
+  ]
+}

@@ -17,7 +17,7 @@ import {
   validateAgent,
 } from './adapters.mjs';
 import { agentDiagnostic, agentPhases, diagnoseAgents, inlineAgentPrompt, resolveAgentDefinition } from './agents.mjs';
-import { resolveShell, runCommand } from './command.mjs';
+import { commandInvocation, runCommand } from './command.mjs';
 import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList } from './config.mjs';
 import {
   cleanupEvidenceDirectory,
@@ -60,7 +60,7 @@ import { createQuietRenderer, resolveQuiet } from './quiet.mjs';
 import { createNetworkMonitor } from './network.mjs';
 import { createTuiRenderer, tuiEnabled } from './tui.mjs';
 import { formatFindings } from './verdict.mjs';
-import { assertCleanCheckout, planWorktree, resumedWorktree, setupWorktree } from './worktree.mjs';
+import { assertCleanCheckout, planWorktree, resumedWorktree, samePath, setupWorktree } from './worktree.mjs';
 
 async function readStdin() {
   if (process.stdin.isTTY) return '';
@@ -238,25 +238,6 @@ function phaseInvocation(phase, ctx, { command, args, cwd, mounts }) {
   });
 }
 
-/**
- * Turn a normalized gate/setup command entry into a `{ command, args }` spawn
- * spec. `argv` entries run directly, no shell involved. `shell` entries go
- * through the resolved shell (POSIX `sh -c`; on Windows, `sh` if Git Bash is
- * on `PATH`, else `pwsh`/`powershell.exe`, or `config.shell` override) since
- * they are user-authored strings that may use quoting, pipes, `&&`, or env
- * vars. An entry sourced from a `pwsh`/`cmd` per-platform key carries a
- * `shellHint` that pins the shell to match, overriding both auto-detection
- * and `config.shell`.
- */
-function commandInvocation(normalized, ctx) {
-  if (normalized.kind === 'argv') {
-    return { command: normalized.argv[0], args: normalized.argv.slice(1) };
-  }
-  const shell = resolveShell({ configuredShell: ctx.config.shell, shellHint: normalized.shellHint ?? null });
-  const flag = Array.isArray(shell.flag) ? shell.flag : [shell.flag];
-  return { command: shell.bin, args: [...flag, normalized.shellString] };
-}
-
 function gitMetadataDirs(ctx) {
   if (!ctx.gitCommonDir) return [];
   const relativePath = relative(ctx.worktree, ctx.gitCommonDir);
@@ -432,7 +413,7 @@ async function runGate(phase, ctx) {
       // user-authored strings that routinely need quoting, pipes, `&&`, and
       // env vars, and naive whitespace splitting mangles all four without
       // complaining. `argv`-form commands run directly, no shell involved.
-      const invocation = commandInvocation(normalized, ctx);
+      const invocation = commandInvocation(normalized, ctx.config.shell);
       const commandExecution = phaseInvocation(phase, ctx, {
         command: invocation.command,
         args: invocation.args,
@@ -681,7 +662,7 @@ async function runEvidence(phase, ctx, variables, { disabled, rerun }) {
       try {
         await runPhaseCommand(
           {
-            ...commandInvocation(command, ctx),
+            ...commandInvocation(command, ctx.config.shell),
             env: { ...env, ALOOP_TASK_FILE: variables.TASK_FILE ?? '' },
             policy: { mode: 'host' },
           },
@@ -799,7 +780,7 @@ async function runSetup(commands, ctx) {
     log(`  $ ${display}`);
     const network = ctx.network.observe('setup', 'setup', ctx.state.data.phaseStartedAt);
     try {
-      const invocation = commandInvocation(normalized, ctx);
+      const invocation = commandInvocation(normalized, ctx.config.shell);
       await runCommand(invocation.command, invocation.args, {
         cwd: ctx.worktree,
         timeoutMs: ctx.config.timeoutMs,
@@ -1287,6 +1268,7 @@ export async function runLoop(options = {}) {
     name,
     log,
     persist: (snapshot) => state.record({ network: snapshot }),
+    persistUsageLimit: (snapshot) => state.record({ usageLimit: snapshot }),
     resumePhase: (name) =>
       config.resolvedPhases.find(
         (phase) =>
@@ -1443,7 +1425,7 @@ export async function runLoop(options = {}) {
     const gitCommonDir = args.dryRun ? null : resolve(worktree, await worktreeGit.commonDir());
     const ownsWorktree = !savedWorktree
       ? worktreeCreated
-      : resolve(savedWorktree) === resolve(state.data.worktree) && state.data.worktreeCreated === true;
+      : state.data.worktreeCreated === true && (await samePath(savedWorktree, state.data.worktree));
     await state.record({ worktree, branch, baseBranch, worktreeCreated: ownsWorktree });
     await state.saveManifest({
       runId: state.data.runId,

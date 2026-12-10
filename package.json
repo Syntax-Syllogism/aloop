@@ -1,6 +1,6 @@
 {
   "name": "@syntax-syllogism/aloop",
-  "version": "0.14.2",
+  "version": "0.14.3",
   "description": "Syntax & Syllogism agentic loop runner.",
   "type": "module",
   "exports": {
@@ -51,7 +51,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test \"test/**/*.test.mjs\"",
+    "test": "node --import ./test/block-real-engines.mjs --test \"test/**/*.test.mjs\"",
     "e2e": "node test/e2e/run.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "prepare": "husky"
@@ -63,6 +63,7 @@
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",
     "markdownlint-cli2": "^0.24.0",
+    "postject": "^1.0.0-alpha.6",
     "prettier": "^3.9.9",
     "typescript": "^5.9.3"
   },

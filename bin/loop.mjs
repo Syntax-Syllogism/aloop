@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { formatNetworkStatus } from '../src/network.mjs';
+import { formatNetworkStatus, formatUsageLimitStatus } from '../src/network.mjs';
 
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
@@ -599,6 +599,7 @@ function printStatus(run, output = console, metrics = null) {
   output.log(`gate     : ${run.gateStatus ?? '-'}`);
   if (run.failureCause) output.log(`cause    : ${run.failureCause}`);
   if (run.network) output.log(`network : ${formatNetworkStatus(run.network)}`);
+  if (run.usageLimit) output.log(`usage    : ${formatUsageLimitStatus(run.usageLimit)}`);
   if (run.evidence) {
     output.log(`evidence : ${run.evidence.outcome}${run.evidence.reason ? ` (${run.evidence.reason})` : ''}`);
     if (run.evidence.outcome === 'none-selected') output.log(`           ${run.evidence.plan.reason}`);

@@ -7,7 +7,7 @@ import { GitFacade } from './git.mjs';
 import { describeJudgeEntry, judgeOutcome } from './judge.mjs';
 import { hashConfig, hashText } from './manifest.mjs';
 import { computeAggregateMetrics, computeRunMetrics, readRunManifests } from './metrics.mjs';
-import { formatNetworkStatus } from './network.mjs';
+import { formatNetworkStatus, formatUsageLimitStatus } from './network.mjs';
 import { operationalContext, pathExists } from './operational-context.mjs';
 import { interpolate, withOperatorNote } from './prompts.mjs';
 import { formatEngineFailure } from './failure.mjs';
@@ -60,6 +60,7 @@ export async function getRunStatus(runsDir, name) {
     updatedAt: info.updatedAt,
     prUrl: info.prUrl,
     ...(info.network ? { network: info.network } : {}),
+    ...(info.usageLimit ? { usageLimit: info.usageLimit } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
     metrics: info.metrics,
   };
@@ -87,6 +88,7 @@ function getRunStatusFields(info) {
     taskFile: info.taskFile,
     prUrl: info.prUrl,
     ...(info.network ? { network: info.network } : {}),
+    ...(info.usageLimit ? { usageLimit: info.usageLimit } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
   };
 }
@@ -135,6 +137,7 @@ function printStatus(status) {
   console.log(`started: ${status.phaseStartedAt ?? '-'}`);
   console.log(`branch: ${status.branch ?? '-'}`);
   printNetwork(status.network);
+  printUsageLimit(status.usageLimit);
   console.log(`duration: ${status.metrics.total.durationMs}ms`);
   console.log(`tokens: ${formatValue(status.metrics.total.tokens)}`);
   console.log(`cost: ${formatValue(status.metrics.total.cost)}`);
@@ -143,6 +146,10 @@ function printStatus(status) {
 
 function printNetwork(network) {
   if (network) console.log(`network : ${formatNetworkStatus(network)}`);
+}
+
+function printUsageLimit(limit) {
+  if (limit) console.log(`usage    : ${formatUsageLimitStatus(limit)}`);
 }
 
 function printAggregate(metrics) {
@@ -157,6 +164,7 @@ function printAggregate(metrics) {
 function printInspection(result) {
   console.log(`${result.name}: ${result.status}`);
   printNetwork(result.network);
+  printUsageLimit(result.usageLimit);
   for (const phase of result.phases) {
     console.log(`  ${phase.phase}  ${phase.status}  ${phase.durationMs ?? '?'}ms`);
   }
@@ -309,6 +317,7 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
     verdict: deriveVerdict(state, phases),
     gateStatus: deriveGateStatus(phases),
     ...(state.network ? { network: state.network } : {}),
+    ...(state.usageLimit ? { usageLimit: state.usageLimit } : {}),
     ...(evidence ? { evidence } : {}),
     ...(evidenceEvents.length ? { evidenceEvents } : {}),
     judge: deriveJudge(phases),
@@ -402,6 +411,7 @@ function watchEvent(type, repoRoot, run, at, from = null, to = null, extra = {})
     prUrl: run.prUrl,
     ...(run.stalled ? { stalled: run.stalled } : {}),
     ...(run.network ? { network: run.network } : {}),
+    ...(run.usageLimit ? { usageLimit: run.usageLimit } : {}),
     runDir: run.runDir,
     ...extra,
   };
@@ -429,6 +439,13 @@ function* networkEvents(repoRoot, run, at, previous) {
   }
   if (network.restoredAt && (network.restoredAt !== previous?.restoredAt || network.lostAt !== previous?.lostAt)) {
     yield watchEvent('network-restored', repoRoot, run, at);
+  }
+}
+
+function* usageLimitEvents(repoRoot, run, at, previous) {
+  const limit = run.usageLimit;
+  if (limit && (limit.at !== previous?.at || limit.phase !== previous?.phase || limit.source !== previous?.source)) {
+    yield watchEvent('usage-limit', repoRoot, run, at);
   }
 }
 
@@ -492,6 +509,7 @@ export async function* watchRuns(options) {
             yield* decisionEvents(context.repoRoot, run, at, 0);
             yield* evidenceEvents(context.repoRoot, run, at, 0);
             yield* networkEvents(context.repoRoot, run, at);
+            yield* usageLimitEvents(context.repoRoot, run, at);
           }
           continue;
         }
@@ -503,6 +521,7 @@ export async function* watchRuns(options) {
         yield* decisionEvents(context.repoRoot, run, at, prior.decisions?.length ?? 0);
         yield* evidenceEvents(context.repoRoot, run, at, prior.evidenceEvents?.length ?? 0);
         yield* networkEvents(context.repoRoot, run, at, prior.network);
+        yield* usageLimitEvents(context.repoRoot, run, at, prior.usageLimit);
       }
       if (initializedRoots.has(context.repoRoot)) {
         for (const [key, run] of priorForRepo) {

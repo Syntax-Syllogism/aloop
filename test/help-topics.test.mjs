@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +15,8 @@ import {
   rewriteDocLinks,
 } from '../src/help-topics.mjs';
 import { commandUsage } from '../bin/loop.mjs';
+import { resolveWindowsExecutable } from '../src/command.mjs';
+import { stubCommand } from './stub-command.mjs';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/loop.mjs', import.meta.url));
@@ -80,21 +85,30 @@ test('aloop help lists topics and renders guides and command manuals', async () 
 });
 
 test('unknown help topic reports suggestions and exits unsuccessfully', async () => {
-  await assert.rejects(exec(process.execPath, [cli, 'help', 'judg'], { cwd: process.cwd() }), (/** @type {any} */ error) => {
-    assert.equal(error.code, 1);
-    assert.match(error.stderr, /aloop help: no command or guide named 'judg'/);
-    assert.match(error.stderr, /judge/);
-    assert.match(error.stderr, /aloop help -a/);
-    return true;
-  });
+  await assert.rejects(
+    exec(process.execPath, [cli, 'help', 'judg'], { cwd: process.cwd() }),
+    (/** @type {any} */ error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /aloop help: no command or guide named 'judg'/);
+      assert.match(error.stderr, /judge/);
+      assert.match(error.stderr, /aloop help -a/);
+      return true;
+    },
+  );
 });
 
-test('npm package includes Markdown guides without docs-site output', async () => {
-  const { stdout } = await exec(
-    'npm',
-    ['pack', '--dry-run', '--json', '--ignore-scripts', '--cache', '/tmp/aloop-npm-cache'],
-    { cwd: process.cwd() },
-  );
+test('npm package includes Markdown guides without docs-site output', async (t) => {
+  const cache = await mkdtemp(join(tmpdir(), 'aloop-npm-cache-'));
+  t.after(() => rm(cache, { force: true, recursive: true }));
+  // Some npm versions still invoke prepare while building the dry-run packlist.
+  const shell = await stubCommand(cache, 'skip-lifecycle', 'process.exit(0);');
+  const args = ['pack', '--dry-run', '--json', '--ignore-scripts', '--script-shell', shell, '--cache', cache];
+  const npmCli =
+    process.env.npm_execpath ??
+    (process.platform === 'win32'
+      ? join(dirname(resolveWindowsExecutable('npm', process.env)), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+      : null);
+  const { stdout } = npmCli ? await exec(process.execPath, [npmCli, ...args]) : await exec('npm', args);
   const [pack] = JSON.parse(stdout);
   const paths = pack.files.map(({ path }) => path);
   assert.ok(paths.includes('docs/loop.md'));

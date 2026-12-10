@@ -86,7 +86,14 @@ if (greet() !== 'hello') process.exit(1);
   gate: ['node gate-check.js'],
   heldOutCheck: [
     'node hidden-check.js',
-    `node -e "if (require('node:child_process').execFileSync('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], {encoding: 'utf8'}).trim() !== 'greet.js') process.exit(1)"`,
+    {
+      argv: [
+        process.execPath,
+        '-e',
+        `if (require('node:child_process').execFileSync('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], {encoding: 'utf8'}).trim() !== 'greet.js') process.exit(1)`,
+      ],
+    },
+    { posix: 'test -f greet.js', cmd: 'if not exist greet.js exit /b 1' },
   ],
   fix: { files: { 'greet.js': 'module.exports = () => "hello";\n' }, message: 'feat: implement greet' },
 };
@@ -103,7 +110,7 @@ test('runEvalCell runs a task through the loop and reports completion, cost, and
   const result = await silently(() => runEvalCell({ task: correctTask, config: fakeEngineConfig }));
   assert.equal(result.task, 'greet-correct');
   assert.equal(result.config, 'fake-engine');
-  assert.equal(result.completed, true);
+  assert.equal(result.completed, true, result.error ?? result.stalled?.reason);
   assert.equal(result.escapedDefect, false);
   assert.equal(result.roundsToConverge, 1);
   assert.match(result.approvedSha, /^[0-9a-f]{40}$/);
@@ -151,6 +158,21 @@ test('runEvalCell detects an escaped defect via the held-out check', async () =>
   const result = await silently(() => runEvalCell({ task: escapedDefectTask, config: fakeEngineConfig }));
   assert.equal(result.completed, true, 'the loop still approves the change');
   assert.equal(result.escapedDefect, true, 'the hidden check catches what the gate/review missed');
+});
+
+test('runEvalCell uses the configured shell for held-out string checks', async () => {
+  const task = {
+    id: 'configured-shell',
+    files: { 'check.cjs': 'const valid = true;\n' },
+    gate: ['check.cjs'],
+    heldOutCheck: ['check.cjs'],
+  };
+  // Node's -c validates a script file. The default shell cannot evaluate this
+  // bare relative filename as a command.
+  const config = { name: 'node-shell', phases: ['gate'], configExtra: { shell: process.execPath } };
+  const result = await silently(() => runEvalCell({ task, config }));
+  assert.equal(result.completed, true, result.error ?? result.stalled?.reason);
+  assert.equal(result.escapedDefect, false);
 });
 
 test('runEval sweeps a corpus x matrix and summarizeEval aggregates per config', async () => {

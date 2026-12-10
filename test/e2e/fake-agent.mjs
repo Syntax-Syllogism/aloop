@@ -61,7 +61,8 @@ export async function runScriptedAgent({ prompt, script, runDir, cwd }) {
   await writeJson(cursorPath, cursor);
 
   if (step.started) await writeFile(step.started, '');
-  if (step.waitFor) await waitForFile(step.waitFor);
+  // A coordinated step can wait for another run to traverse several phases.
+  if (step.waitFor) await waitForFile(step.waitFor, 90_000);
   if (step.sleepMs) await delay(step.sleepMs);
   if (step.hang) await new Promise(() => setInterval(() => {}, 1_000));
   for (const [file, contents] of Object.entries(step.write ?? {})) {

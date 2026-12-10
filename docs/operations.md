@@ -63,6 +63,7 @@ Every line has a `type` and a UTC `at` timestamp:
 | `evidence-finished`          | The phase recorded its overall evidence result         | `null`                    |
 | `network-lost`               | A new network incident was detected                    | `null`                    |
 | `network-restored`           | Normal command output resumed after a network incident | `null`                    |
+| `usage-limit`                | An engine reported a usage limit                       | `null`                    |
 | `timeout`                    | The idle timeout elapsed                               | Not applicable            |
 
 Run events include `repo`, `name`, `status`, `currentPhase`, `phaseStartedAt`, `verdict`, `gateStatus`, `branch`, `prUrl`, and `runDir`. A stalled run includes only its phase and a reason cut to 300 characters. A timeout line includes `idleMs`.
@@ -74,7 +75,7 @@ Details worth knowing:
 - Evidence events add `approvedSha`. A scenario event includes `receipt` and
   the final event includes `evidence`. The events are read from the saved
   manifest even if the phase finishes between polls. See [Evidence scenarios](evidence.md).
-- Any event for a run with a recorded network incident carries the latest incident in `network`. Network events are emitted for it, and if that incident starts and recovers between polls, watch emits both events from its saved timestamps.
+- Any event for a run with a recorded network incident carries the latest incident in `network`. Network events are emitted for it, and if that incident starts and recovers between polls, watch emits both events from its saved timestamps. Likewise, an event for a run with a recorded usage limit carries it in `usageLimit`, and `usage-limit` is emitted once per limit. `--only status` keeps `usage-limit` events.
 - Reviewers and repair phases appear under their own names, including moves back to review or gate on later attempts.
 - A phase that starts and finishes between polls may be missed. A change to `phaseStartedAt` alone emits nothing.
 - Runs created before phase entries were recorded report the last non-skipped manifest phase (completed or stalled), with a null `phaseStartedAt`.

@@ -1,6 +1,7 @@
-import { mkdtemp, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { stubCommand, realGit } from './stub-command.mjs';
+import { mkdtemp, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
@@ -176,7 +177,9 @@ async function git(cwd, ...args) {
 }
 
 async function repoFixture({ config = null, phases = null } = {}) {
-  const parent = await mkdtemp(join(tmpdir(), 'loop-fixture-'));
+  // Canonical temp paths: aloop reports git's real paths, and Windows runners
+  // can hand out TEMP as an 8.3 short name.
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'loop-fixture-')));
   const root = join(parent, 'repo');
   await mkdir(root);
   await git(root, 'init', '--initial-branch=master');
@@ -186,7 +189,7 @@ async function repoFixture({ config = null, phases = null } = {}) {
   await git(root, 'add', '.');
   await git(root, 'commit', '-m', 'chore: init');
 
-  const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
+  const worktreeRoot = await realpath(await mkdtemp(join(tmpdir(), 'loop-trees-')));
   const body =
     config ??
     `export default {
@@ -198,7 +201,7 @@ async function repoFixture({ config = null, phases = null } = {}) {
   await writeFile(join(root, 'loop.config.mjs'), body);
   await writeFile(join(root, '.git', 'info', 'exclude'), '/.loop/runs/\n/loop.config.mjs\n');
 
-  const wiki = await mkdtemp(join(tmpdir(), 'loop-wiki-'));
+  const wiki = await realpath(await mkdtemp(join(tmpdir(), 'loop-wiki-')));
   await git(wiki, 'init', '--initial-branch=master');
   const workItem = join(wiki, 'ss-demo-feature.md');
   await writeFile(workItem, '---\nstatus: TODO\n---\n\n# Demo\n\n## Implementation Notes\n\nDo the thing.\n');
@@ -284,6 +287,73 @@ test('network failures from an engine, setup, and gate report a resumable stall'
       assert.deepEqual(result.network, saved.network);
       assert.ok(display.some((line) => line.startsWith('network : lost at ')));
     }
+  }
+});
+
+test('an engine usage limit stalls with the reset time instead of a network loss', async (t) => {
+  const originalExitCode = process.exitCode;
+  t.after(() => {
+    process.exitCode = originalExitCode;
+  });
+  const limit =
+    'ERROR: You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:25 PM.';
+  // Fixture source codex printed earlier in the failed run, then the limit itself.
+  const quoted = '221-    const script = `console.error("ERROR: Reconnecting... 2/5");`';
+  const script = `console.log(${JSON.stringify(quoted)}); console.error(${JSON.stringify(limit)}); process.exitCode = 1;`;
+  const argv = JSON.stringify([process.execPath, '-e', script]);
+  const { root, workItem } = await repoFixture({
+    config: `export default { worktrees: false, phases: ['implement'], engines: { default: 'codex' },
+      adapters: { codex: { command() { const [command, ...args] = ${argv}; return { command, args }; } } } };`,
+  });
+  const args = { cwd: root, taskFile: workItem, name: 'ss-demo-feature', yes: true, quiet: true, heartbeatMinutes: 0 };
+  const logs = [];
+  const progress = new PassThrough();
+  progress.on('data', (chunk) => logs.push(chunk.toString()));
+  const watch = watchRuns({
+    repos: [root],
+    sleep: () =>
+      assert.rejects(
+        withProgressOutput(progress, () => runLoop({ args })),
+        (error) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /^implement failed: codex usage limit reached \(ERROR: You/);
+          assert.match(
+            error.message,
+            /Wait for the reset at 6:25 PM, then resume with: aloop --resume --name ss-demo-feature --from implement$/,
+          );
+          return true;
+        },
+      ),
+  });
+  try {
+    assert.equal((await watch.next()).value.type, 'appeared');
+    const { value: event } = await watch.next();
+    assert.equal(event.type, 'usage-limit');
+    assert.equal(event.usageLimit.resetsAt, '6:25 PM');
+  } finally {
+    await watch.return();
+  }
+  const saved = JSON.parse(await readFile(join(root, '.loop', 'runs', 'ss-demo-feature', 'state.json'), 'utf8'));
+  assert.equal(saved.status, 'stalled');
+  assert.equal(saved.network, undefined);
+  assert.deepEqual(
+    { phase: saved.usageLimit.phase, source: saved.usageLimit.source, resetsAt: saved.usageLimit.resetsAt },
+    { phase: 'implement', source: 'codex', resetsAt: '6:25 PM' },
+  );
+  assert.match(saved.stalled.reason, /usage limit reached/);
+  assert.doesNotMatch(logs.join(''), /network:/);
+  assert.match(logs.join(''), /usage: codex hit its usage limit\. It resets at 6:25 PM/);
+  for (const command of ['status', 'inspect']) {
+    const display = [];
+    const result = await runCliOperationalCommand(
+      { command, runName: 'ss-demo-feature' },
+      { cwd: root, output: { log: (line) => display.push(line) } },
+    );
+    assert.deepEqual(result.usageLimit, saved.usageLimit);
+    assert.ok(
+      display.some((line) => /^usage {4}: codex hit at \d\d:\d\d in implement, resets at 6:25 PM/.test(line)),
+      display.join('\n'),
+    );
   }
 });
 
@@ -614,29 +684,35 @@ test('the GitHub publish backend drives gh and verifies the created draft PR', a
   await writeFile(join(runDir, 'pr.md'), 'Title: Publish fixture\n\nThis is a fixture PR.\n');
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
   const prState = join(runDir, 'gh-pr.json');
-  await writeFile(
-    join(binDir, 'gh'),
-    `#!/bin/sh
-if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
-if [ "$1" = pr ] && [ "$2" = view ]; then
-  if [ -f "$FAKE_PR_STATE" ]; then cat "$FAKE_PR_STATE"; exit 0; fi
-  echo 'no pull requests found' >&2
-  exit 1
-fi
-if [ "$1" = pr ] && [ "$2" = create ]; then
-  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'$FAKE_SHA'","isDraft":true,"state":"OPEN"}' > "$FAKE_PR_STATE"
-  exit 0
-fi
-if [ "$1" = pr ] && [ "$2" = edit ]; then exit 0; fi
-exit 1
+  await stubCommand(
+    binDir,
+    'gh',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const [group, action] = args;
+const state = process.env.FAKE_PR_STATE;
+if (group === 'auth' && action === 'status') process.exit(0);
+if (group === 'pr' && action === 'view') {
+  if (existsSync(state)) {
+    process.stdout.write(readFileSync(state));
+    process.exit(0);
+  }
+  console.error('no pull requests found');
+  process.exit(1);
+}
+if (group === 'pr' && action === 'create') {
+  writeFileSync(state, JSON.stringify({ url: 'https://github.com/example/project/pull/42', number: 42, baseRefName: 'master', headRefOid: process.env.FAKE_SHA, isDraft: true, state: 'OPEN' }) + '\\n');
+  process.exit(0);
+}
+if (group === 'pr' && action === 'edit') process.exit(0);
+process.exit(1);
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalSha = process.env.FAKE_SHA;
   const originalState = process.env.FAKE_PR_STATE;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FAKE_SHA = approvedSha;
   process.env.FAKE_PR_STATE = prState;
   const realGit = new GitFacade(root);
@@ -911,8 +987,13 @@ test('review role selection rejects unknown and duplicate roles', async () => {
 });
 
 test('specialized blockers enter repair and all reviewers approve the repaired round', async () => {
-  const observeGate =
-    'node -p "require(\'./.loop/runs/ss-demo-feature/state.json\').currentPhase" >> .loop/runs/ss-demo-feature/observed-phases';
+  const observeGate = {
+    argv: [
+      process.execPath,
+      '-e',
+      "const fs = require('node:fs'); const dir = './.loop/runs/ss-demo-feature/'; fs.appendFileSync(dir + 'observed-phases', require(dir + 'state.json').currentPhase + '\\n');",
+    ],
+  };
   const agentScript = `
 const fs = require('node:fs');
 const path = require('node:path');
@@ -1144,7 +1225,7 @@ test('normalizePhases gives custom phases a safe permission default and rejects 
   const phases = normalizePhases(
     [
       { name: 'custom', kind: 'agent' },
-      { name: 'custom-gate', kind: 'gate', commands: ['true'] },
+      { name: 'custom-gate', kind: 'gate', commands: [{ argv: ['node', '-e', 'process.exit(0)'] }] },
       { name: 'custom-publish', kind: 'publish' },
     ],
     { maxRounds: 3 },
@@ -1170,7 +1251,7 @@ test('normalizePhases marks only docs optional by default', () => {
 test('a required gate cannot be skipped interactively', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate', 'publish'],
   worktreeRoot: ${JSON.stringify(await mkdtemp(join(tmpdir(), 'loop-trees-')))},
 };
@@ -1345,7 +1426,9 @@ test('loadConfig merges overrides over the config file', async () => {
 });
 
 test('loadConfig exposes the preset key and defaults it to null', async () => {
-  const { root } = await repoFixture({ config: "export default { preset: 'work-item', gate: ['true'] };\n" });
+  const { root } = await repoFixture({
+    config: "export default { preset: 'work-item', gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
+  });
   const config = await loadConfig(root);
   assert.equal(config.preset, 'work-item');
   assert.equal(defaults.preset, null);
@@ -1460,19 +1543,22 @@ test('loadConfig fails fast on a posix-only gate command when the host is Window
 test('loadConfig accepts argv and per-platform gate commands on the current platform', async () => {
   const { root } = await repoFixture({
     config: `export default {
-  gate: [{ argv: ['true'] }, { posix: 'true', windows: 'cmd /c exit 0' }],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }, { posix: 'true', windows: 'cmd /c exit 0' }],
 };
 `,
   });
   const config = await loadConfig(root);
-  assert.deepEqual(config.gate, [{ argv: ['true'] }, { posix: 'true', windows: 'cmd /c exit 0' }]);
+  assert.deepEqual(config.gate, [
+    { argv: ['node', '-e', 'process.exit(0)'] },
+    { posix: 'true', windows: 'cmd /c exit 0' },
+  ]);
 });
 
 test('loadConfig validates run budget limits', async () => {
   const { root } = await repoFixture({
     config: `export default {
   budget: { tokens: 12, usd: 0.75, wallClockMs: 5000 },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -1486,7 +1572,7 @@ test('loadConfig validates run budget limits', async () => {
 test('loadConfig resolves and validates optional repeated-blocker judges', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   judges: { local: { kind: 'systemone', command: ['node', 'judge.mjs'] } },
   judge: { name: 'local', onRepeat: 'continue' },
 };`,
@@ -1505,7 +1591,7 @@ test('loadConfig resolves and validates optional repeated-blocker judges', async
   await runLoop({ args: { taskFile: workItem, cwd: root, noJudge: true, onRepeat: 'stall', dryRun: true, yes: true } });
   await writeFile(
     join(root, 'loop.config.mjs'),
-    `export default { gate: ['true'], judge: { kind: 'systemone', baseUrl: 'http://x', command: ['node', 'x'] } };`,
+    `export default { gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], judge: { kind: 'systemone', baseUrl: 'http://x', command: ['node', 'x'] } };`,
   );
   await assert.rejects(loadConfig(root), /exactly one of baseUrl or command/);
 });
@@ -1518,7 +1604,7 @@ test('dry-run prints the resolved judge override without invoking its transport'
     join(root, 'loop.config.mjs'),
     `export default {
   worktrees: false,
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   judges: {
     local: { kind: 'command', command: [process.execPath, '-e', ${JSON.stringify(judgeScript)}] },
   },
@@ -1545,7 +1631,7 @@ test('loadConfig normalizes engine descriptors and inherits the default settings
     default: { name: 'claude', model: 'sonnet', effort: 'high' },
     review: { name: 'codex', effort: 'medium' },
   },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -1596,7 +1682,7 @@ test('specialized reviewers inherit their resolved review engine', async () => {
     'review-security': { effort: 'low' },
   },
   reviewRoles: ['security'],
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -1608,12 +1694,14 @@ test('specialized reviewers inherit their resolved review engine', async () => {
 
 test('engine keys reject typos and non-agent phases while inactive known keys warn', async () => {
   const typo = await repoFixture({
-    config: "export default { engines: { default: 'claude', implment: 'codex' }, gate: ['true'] };\n",
+    config:
+      "export default { engines: { default: 'claude', implment: 'codex' }, gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
   });
   await assert.rejects(loadConfig(typo.root), /Unknown engines key "implment"\. Valid keys: default,/);
 
   const nonAgent = await repoFixture({
-    config: "export default { engines: { default: 'claude', gate: 'codex' }, gate: ['true'] };\n",
+    config:
+      "export default { engines: { default: 'claude', gate: 'codex' }, gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
   });
   await assert.rejects(loadConfig(nonAgent.root), /engines\.gate has no effect/);
 
@@ -1633,12 +1721,14 @@ test('engine keys reject typos and non-agent phases while inactive known keys wa
 
 test('engine entries reject unknown fields and a partial default', async () => {
   const unknownField = await repoFixture({
-    config: "export default { engines: { default: 'claude', docs: { modle: 'cheap' } }, gate: ['true'] };\n",
+    config:
+      "export default { engines: { default: 'claude', docs: { modle: 'cheap' } }, gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
   });
   await assert.rejects(loadConfig(unknownField.root), /Engine "docs" has unknown field "modle"/);
 
   const partialDefault = await repoFixture({
-    config: "export default { engines: { default: { model: 'cheap' } }, gate: ['true'] };\n",
+    config:
+      "export default { engines: { default: { model: 'cheap' } }, gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
   });
   await assert.rejects(loadConfig(partialDefault.root), /Engine "default" is missing a non-empty name/);
 });
@@ -1668,7 +1758,7 @@ test('loadConfig rejects unsupported engine effort combinations', async () => {
   const { root } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'agy', effort: 'xhigh' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -1690,7 +1780,7 @@ test('loadConfig accepts a custom adapter and its dry-run command is rendered', 
     },
   },
   engines: { default: { name: 'mytool', model: 'custom-model', effort: 'custom-effort' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktrees: false,
 };
@@ -1817,7 +1907,7 @@ const backend = {
 };
 
 export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   remote: 'origin',
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
   publish: { backend, draft: true },
@@ -1830,29 +1920,32 @@ export default {
   await git(root, 'remote', 'add', 'origin', remoteRepo);
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-publish-retry-bin-'));
-  const realGitPath = (await exec('sh', ['-c', 'command -v git'])).stdout.trim();
-  await writeFile(
-    join(binDir, 'git'),
-    `#!/bin/sh
-if [ "$1" = push ]; then printf '%s\\n' push >> "$PUBLISH_ATTEMPTS"; fi
-exec "$REAL_GIT" "$@"
+  const realGitPath = await realGit();
+  await stubCommand(
+    binDir,
+    'git',
+    `import { spawnSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'push') appendFileSync(process.env.PUBLISH_ATTEMPTS, 'push\\n');
+const result = spawnSync(process.env.REAL_GIT, args, { stdio: 'inherit' });
+process.exit(result.status ?? 1);
 `,
-    { mode: 0o755 },
   );
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *'Take on the role of a senior developer'*)
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[]}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Write \`'*'/pr.md'*)
-    printf '%s\\n\\n%s\\n' 'Title: Retry fixture' 'The description is ready.' > "$FIXTURE_PR_PATH"
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+} else if (prompt.includes('Write ' + String.fromCharCode(96)) && prompt.includes('pr.md')) {
+  writeFileSync(process.env.FIXTURE_PR_PATH, 'Title: Retry fixture\\n\\nThe description is ready.\\n');
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -1863,7 +1956,7 @@ esac
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.PUBLISH_ATTEMPTS = attemptsPath;
   process.env.REAL_GIT = realGitPath;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
@@ -1935,7 +2028,7 @@ test('custom adapters without efforts accept any configured effort', async () =>
     config: `export default {
   adapters: { mytool: { command: () => ({ command: 'mytool', args: [] }) } },
   engines: { default: { name: 'mytool', effort: 'custom-effort' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -1948,7 +2041,7 @@ test('custom adapter efforts reject unsupported values', async () => {
     config: `export default {
   adapters: { mytool: { command: () => ({ command: 'mytool', args: [] }), efforts: ['fast', 'slow'] } },
   engines: { default: { name: 'mytool', effort: 'custom-effort' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
 };
 `,
   });
@@ -2299,7 +2392,7 @@ test('built-in adapters scope artifact-only writes away from the worktree', () =
 test('a native Codex artifact-only review isolates source reads from worktree writes', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   engines: { default: 'codex' },
   phases: ['review'],
   worktrees: false,
@@ -2307,10 +2400,10 @@ test('a native Codex artifact-only review isolates source reads from worktree wr
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'codex'),
-    `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'codex',
+    `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -2338,14 +2431,13 @@ writeFileSync(join(runDir, 'custom-cwd.txt'), process.cwd());
 writeFileSync(join(runDir, 'source-read.md'), readFileSync(join(sourceDir, 'README.md')));
 if (addDirs.includes(taskDir)) appendFileSync(taskFile, '\\n## Code Review\\n\\nReview complete.\\n');
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalWorktree = process.env.FIXTURE_WORKTREE;
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_WORKTREE = root;
   console.log = () => {};
   let summary;
@@ -2364,9 +2456,10 @@ if (addDirs.includes(taskDir)) appendFileSync(taskFile, '\\n## Code Review\\n\\n
   assert.equal(await readFile(join(summary.runDir, 'README.md'), 'utf8'), 'artifact cwd\n');
   const reviewCwd = (await readFile(join(summary.runDir, 'custom-cwd.txt'), 'utf8')).trim();
   assert.notEqual(reviewCwd, summary.runDir);
-  assert.match(reviewCwd, /aloop-source-[^/]+\/repo$/);
+  assert.match(reviewCwd, /aloop-source-[^\\/]+[\\/]repo$/);
   assert.equal(await readFile(join(summary.runDir, 'review-round-1.md'), 'utf8'), 'review complete\n');
-  assert.equal(await readFile(join(summary.runDir, 'source-read.md'), 'utf8'), '# fixture\n');
+  const sourceRead = await readFile(join(summary.runDir, 'source-read.md'), 'utf8');
+  assert.equal(sourceRead.replaceAll('\r\n', '\n'), '# fixture\n');
   assert.match(await readFile(workItem, 'utf8'), /## Code Review/);
 });
 
@@ -2374,7 +2467,7 @@ test('a native Codex pr-description phase does not receive the external task-fil
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   engines: { default: 'codex' },
   phases: ['pr-description'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -2382,10 +2475,10 @@ test('a native Codex pr-description phase does not receive the external task-fil
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'codex'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'codex',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -2405,13 +2498,12 @@ if (addDirs.includes(taskDir)) {
 writeFileSync(join(dirname(prPath), 'custom-cwd.txt'), process.cwd());
 writeFileSync(prPath, 'Title: fixture pr\\n\\nBody text.\\n');
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = () => {};
   let summary;
   try {
@@ -2426,7 +2518,7 @@ writeFileSync(prPath, 'Title: fixture pr\\n\\nBody text.\\n');
   assert.equal(await readFile(join(summary.runDir, 'pr.md'), 'utf8'), 'Title: fixture pr\n\nBody text.\n');
   const descriptionCwd = (await readFile(join(summary.runDir, 'custom-cwd.txt'), 'utf8')).trim();
   assert.notEqual(descriptionCwd, summary.runDir);
-  assert.match(descriptionCwd, /aloop-source-[^/]+\/repo$/);
+  assert.match(descriptionCwd, /aloop-source-[^\\/]+[\\/]repo$/);
   assert.equal(await readFile(join(dirname(workItem), 'native-task-file-write.txt'), 'utf8').catch(() => null), null);
 });
 
@@ -2470,7 +2562,7 @@ test('an unaware custom read-only adapter starts in the source snapshot', async 
   assert.equal(await readFile(join(summary.runDir, 'README.md'), 'utf8'), 'custom artifact cwd\n');
   const reviewCwd = (await readFile(join(summary.runDir, 'custom-cwd.txt'), 'utf8')).trim();
   assert.notEqual(reviewCwd, summary.runDir);
-  assert.match(reviewCwd, /aloop-source-[^/]+\/repo$/);
+  assert.match(reviewCwd, /aloop-source-[^\\/]+[\\/]repo$/);
 });
 
 test('the claude renderer turns stream events into readable progress lines', () => {
@@ -2691,6 +2783,7 @@ test('the default per-command timeout leaves room for a real implement phase', (
 
 test('slugFor derives a filesystem-safe slug from bare names and paths with various extensions', () => {
   assert.equal(slugFor('/home/j/wiki/work-items/afmt-Clippy_Cleanup.md'), 'afmt-clippy-cleanup');
+  assert.equal(slugFor(String.raw`C:\wiki\work-items\my-spec.md`), 'my-spec');
   assert.equal(slugFor('my-spec.txt'), 'my-spec');
   assert.equal(slugFor('/path/to/feature.markdown'), 'feature');
   assert.equal(slugFor('bare-name'), 'bare-name');
@@ -3402,7 +3495,8 @@ test('a run-time preset renders bundled prompts and logs its selection', async (
 
 test('a saved preset is reused on resume and rejects a conflicting flag', async () => {
   const { root, workItem } = await repoFixture({
-    config: "export default { phases: ['gate'], gate: ['true'], worktrees: false, preset: 'work-item' };\n",
+    config:
+      "export default { phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], worktrees: false, preset: 'work-item' };\n",
   });
   await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
 
@@ -3427,7 +3521,8 @@ test('a saved preset is reused on resume and rejects a conflicting flag', async 
 
 test('a relative external preset stays anchored to its original cwd on resume', async () => {
   const { root, workItem } = await repoFixture({
-    config: "export default { phases: ['gate'], gate: ['true'], worktrees: false };\n",
+    config:
+      "export default { phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], worktrees: false };\n",
   });
   const initialPreset = join(root, 'preset', 'prompts');
   const alternatePreset = join(root, 'resume', 'preset', 'prompts');
@@ -3495,26 +3590,28 @@ test('a completed agent phase writes a commit-attested manifest entry', async ()
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-printf 'done\\n' > implemented.txt
-git add implemented.txt
-git commit -m 'feat: implement fixture'
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+writeFileSync('implemented.txt', 'done\\n');
+execFileSync('git', ['add', 'implemented.txt']);
+execFileSync('git', ['commit', '-m', 'feat: implement fixture']);
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -3547,20 +3644,20 @@ git commit -m 'feat: implement fixture'
 
 test('a token budget stalls before the next phase and resumes after raising the limit', async () => {
   const meteredScript = `
-n=$(find . -maxdepth 1 -name 'budget-phase-*.txt' | wc -l)
-next=$((n + 1))
-file="budget-phase-$next.txt"
-printf 'done\\n' > "$file"
-git add "$file"
-git commit -m "feat: metered phase $next"
-printf '%s\\n' '{"type":"result","usage":{"input_tokens":6,"output_tokens":4,"cost":0.1}}'
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', ['-c', 'user.name=Loop Test', '-c', 'user.email=loop@example.com', ...args]);
+const n = fs.readdirSync('.').filter((file) => /^budget-phase-.*[.]txt$/.test(file)).length;
+const file = 'budget-phase-' + (n + 1) + '.txt';
+fs.writeFileSync(file, 'done\\n');
+git('add', file);
+git('commit', '-m', 'feat: metered phase');
 `;
   const { root, workItem } = await repoFixture({
     config: `export default {
   adapters: {
     metered: {
       command() {
-        return { command: 'sh', args: ['-c', ${JSON.stringify(meteredScript)}] };
+        return { command: process.execPath, args: ['-e', ${JSON.stringify(meteredScript)}] };
       },
       usage: () => ({ tokens: 10, cost: 0.1 }),
     },
@@ -3603,7 +3700,7 @@ printf '%s\\n' '{"type":"result","usage":{"input_tokens":6,"output_tokens":4,"co
   adapters: {
     metered: {
       command() {
-        return { command: 'sh', args: ['-c', ${JSON.stringify(meteredScript)}] };
+        return { command: process.execPath, args: ['-e', ${JSON.stringify(meteredScript)}] };
       },
       usage: () => ({ tokens: 10, cost: 0.1 }),
     },
@@ -3834,26 +3931,27 @@ fs.writeFileSync('final-runs', String(attempts));
   assert.equal(completedState.data.phases.final.budgetExhausted, false);
 });
 
-test('a wall-clock budget stalls between phases', async () => {
+test('a wall-clock budget stalls between phases', async (t) => {
   const { root, workItem } = await repoFixture({
     config: `export default {
   phases: [
-    { name: 'slow', kind: 'gate', commands: ['sleep 0.6'] },
-    { name: 'next', kind: 'gate', commands: ['true'] },
+    { name: 'slow', kind: 'gate', commands: [{ argv: ['node', '-e', 'console.log("slow gate")'] }] },
+    { name: 'next', kind: 'gate', commands: [{ argv: ['node', '-e', 'process.exit(0)'] }] },
   ],
   budget: { wallClockMs: 500 },
   worktrees: false,
 };
 `,
   });
-  const original = console.log;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const originalExitCode = process.exitCode;
-  console.log = () => {};
+  t.mock.method(console, 'log', (line) => {
+    if (line.startsWith('  $ ') && line.includes('slow gate')) t.mock.timers.tick(600);
+  });
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
   } finally {
-    console.log = original;
     process.exitCode = originalExitCode;
   }
   assert.equal(summary.stalled.phase, 'next');
@@ -3913,13 +4011,15 @@ test('a failing implementation agent writes a stalled manifest entry before reje
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), "#!/bin/sh\nprintf 'implementation failed\\n' >&2\nexit 7\n", {
-    mode: 0o755,
-  });
+  await stubCommand(
+    binDir,
+    'claude',
+    "if (process.argv[2] !== '--version') { console.error('implementation failed'); process.exit(7); }",
+  );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   try {
     await assert.rejects(runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }), /Command failed: claude/);
   } finally {
@@ -3954,11 +4054,15 @@ test('a failing verdict agent writes a stalled manifest entry before rejecting',
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), "#!/bin/sh\nprintf 'review failed\\n' >&2\nexit 9\n", { mode: 0o755 });
+  await stubCommand(
+    binDir,
+    'claude',
+    "if (process.argv[2] !== '--version') { console.error('review failed'); process.exit(9); }",
+  );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   try {
     await assert.rejects(runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }), /Command failed: claude/);
   } finally {
@@ -3985,7 +4089,7 @@ test('a gate manifest entry records each command receipt and a stall', async () 
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true', 'false'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }, { argv: ['node', '-e', 'process.exit(1)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4010,8 +4114,8 @@ test('a gate manifest entry records each command receipt and a stall', async () 
   assert.deepEqual(
     entry.gateReceipts.map((receipt) => [receipt.command, receipt.exitCode]),
     [
-      ['true', 0],
-      ['false', 1],
+      ['node -e process.exit(0)', 0],
+      ['node -e process.exit(1)', 1],
     ],
   );
   assert.ok(entry.gateReceipts.every((receipt) => typeof receipt.durationMs === 'number'));
@@ -4021,7 +4125,7 @@ test('a silent passing gate declares a log artifact that exists', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4053,20 +4157,19 @@ test('a verdict manifest entry binds the verdict to its reviewed SHA', async () 
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 const verdictPath = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
 writeFileSync(verdictPath, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [], summary: 'looks good' }));
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -4089,7 +4192,7 @@ test('the approved description is pushed and published with verified PR metadata
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   remote: 'origin',
   phases: ['implement', 'docs', 'gate', 'review', 'pr-description', 'publish'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -4100,67 +4203,67 @@ test('the approved description is pushed and published with verified PR metadata
   await git(remoteRepo, 'init', '--bare');
   await git(root, 'remote', 'add', 'origin', 'git@github.com:example/project.git');
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  const realGitPath = (await exec('sh', ['-c', 'command -v git'])).stdout.trim();
-  await writeFile(
-    join(binDir, 'git'),
-    `#!/bin/sh
-if [ "$1" = push ] && [ "$3" = origin ]; then
-  exec "$FAKE_GIT_PATH" push "$2" "$FAKE_REMOTE" "$4"
-fi
-if [ "$1" = ls-remote ] && [ "$2" = origin ]; then
-  exec "$FAKE_GIT_PATH" ls-remote "$FAKE_REMOTE" "$3"
-fi
-exec "$FAKE_GIT_PATH" "$@"
+  const realGitPath = await realGit();
+  await stubCommand(
+    binDir,
+    'git',
+    `import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args[0] === 'push' && args[2] === 'origin') args[2] = process.env.FAKE_REMOTE;
+if (args[0] === 'ls-remote' && args[1] === 'origin') args[1] = process.env.FAKE_REMOTE;
+const result = spawnSync(process.env.FAKE_GIT_PATH, args, { stdio: 'inherit' });
+process.exit(result.status ?? 1);
 `,
-    { mode: 0o755 },
   );
   const prState = join(root, '.loop/runs/ss-demo-feature/gh-pr.json');
   const ghLog = join(root, '.loop/runs/ss-demo-feature/gh.log');
-  await writeFile(
-    join(binDir, 'gh'),
-    `#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
-if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
-if [ "$1" = pr ] && [ "$2" = view ]; then
-  if [ -f "$FAKE_PR_STATE" ]; then cat "$FAKE_PR_STATE"; exit 0; fi
-  printf '%s\\n' 'no pull requests found' >&2
-  exit 1
-fi
-if [ "$1" = pr ] && [ "$2" = create ]; then
-  head=$(git rev-parse HEAD)
-  printf '%s\\n' '{"url":"https://github.com/example/project/pull/42","number":42,"baseRefName":"master","headRefOid":"'"$head"'","isDraft":true,"state":"OPEN"}' > "$FAKE_PR_STATE"
-  exit 0
-fi
-exit 1
+  await stubCommand(
+    binDir,
+    'gh',
+    `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+const args = process.argv.slice(2);
+const [group, action] = args;
+const state = process.env.FAKE_PR_STATE;
+appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\\n');
+if (group === 'auth' && action === 'status') process.exit(0);
+if (group === 'pr' && action === 'view') {
+  if (existsSync(state)) {
+    process.stdout.write(readFileSync(state));
+    process.exit(0);
+  }
+  console.error('no pull requests found');
+  process.exit(1);
+}
+if (group === 'pr' && action === 'create') {
+  writeFileSync(state, JSON.stringify({ url: 'https://github.com/example/project/pull/42', number: 42, baseRefName: 'master', headRefOid: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), isDraft: true, state: 'OPEN' }) + '\\n');
+  process.exit(0);
+}
+process.exit(1);
 `,
-    { mode: 0o755 },
   );
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *documentation-as-built*)
-    printf '%s\\n' '# as built' > docs-as-built.md
-    git add docs-as-built.md
-    git commit -m 'docs: reconcile fixture documentation'
-    ;;
-  *'Take on the role of a senior developer'*)
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[],"nits":[],"summary":"documentation is covered"}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Write \`'*'/pr.md'*)
-    printf '%s\\n\\n%s\\n' 'Title: Fixture description' 'The description is ready.' > "$FIXTURE_PR_PATH"
-    ;;
-  *'Push to '*)
-    ;;
-  *)
-    printf '%s\\n' implemented > implemented.txt
-    git add implemented.txt
-    git commit -m 'feat: implement fixture'
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('documentation-as-built')) {
+  writeFileSync('docs-as-built.md', '# as built\\n');
+  execFileSync('git', ['add', 'docs-as-built.md']);
+  execFileSync('git', ['commit', '-m', 'docs: reconcile fixture documentation']);
+} else if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [], summary: 'documentation is covered' }));
+} else if (prompt.includes('Write ' + String.fromCharCode(96)) && prompt.includes('pr.md')) {
+  writeFileSync(process.env.FIXTURE_PR_PATH, 'Title: Fixture description\\n\\nThe description is ready.\\n');
+} else {
+  writeFileSync('implemented.txt', 'implemented\\n');
+  execFileSync('git', ['add', 'implemented.txt']);
+  execFileSync('git', ['commit', '-m', 'feat: implement fixture']);
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -4172,7 +4275,7 @@ esac
   const originalRemote = process.env.FAKE_REMOTE;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
   process.env.FIXTURE_PR_PATH = join(root, '.loop/runs/ss-demo-feature/pr.md');
   process.env.FAKE_PR_STATE = prState;
@@ -4235,43 +4338,41 @@ test('an approved run can resume PR description after a clean-tree stall', async
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate', 'review', 'pr-description'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *documentation-as-built*)
-    printf '%s\\n' '# as built' > docs-as-built.md
-    git add docs-as-built.md
-    git commit -m 'docs: reconcile fixture documentation'
-    ;;
-  *'Take on the role of a senior developer'*)
-   printf '%s\\n' '{"verdict":"APPROVED","blocking":[],"nits":[]}' > "$FIXTURE_VERDICT_PATH"
-   ;;
- *'Write \`'*'/pr.md'*)
-    attempts_file="\${FIXTURE_PR_PATH%/*}/description-attempts"
-    if test -f "$attempts_file"; then
-      printf '%s\\n\\n%s\\n' 'Title: Fixture description' 'The description is ready.' > "$FIXTURE_PR_PATH"
-    else
-      : > "$attempts_file"
-      printf '%s\\n' 'clean this before publishing' > "$FIXTURE_WORKTREE/review-dirty.txt"
-    fi
-   ;;
-  *)
-    printf '%s\\n' implemented > implemented.txt
-    git add implemented.txt
-    git commit -m 'feat: implement fixture'
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('documentation-as-built')) {
+  writeFileSync('docs-as-built.md', '# as built\\n');
+  execFileSync('git', ['add', 'docs-as-built.md']);
+  execFileSync('git', ['commit', '-m', 'docs: reconcile fixture documentation']);
+} else if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+} else if (prompt.includes('Write ' + String.fromCharCode(96)) && prompt.includes('pr.md')) {
+  const attempts = join(dirname(process.env.FIXTURE_PR_PATH), 'description-attempts');
+  if (existsSync(attempts)) {
+    writeFileSync(process.env.FIXTURE_PR_PATH, 'Title: Fixture description\\n\\nThe description is ready.\\n');
+  } else {
+    writeFileSync(attempts, '');
+    writeFileSync(join(process.env.FIXTURE_WORKTREE, 'review-dirty.txt'), 'clean this before publishing\\n');
+  }
+} else {
+  writeFileSync('implemented.txt', 'implemented\\n');
+  execFileSync('git', ['add', 'implemented.txt']);
+  execFileSync('git', ['commit', '-m', 'feat: implement fixture']);
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -4281,7 +4382,7 @@ esac
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
   process.env.FIXTURE_PR_PATH = join(root, '.loop/runs/ss-demo-feature/pr.md');
   process.env.FIXTURE_WORKTREE = join(worktreeRoot, 'ss-demo-feature');
@@ -4326,34 +4427,34 @@ test('a missing or malformed PR description stalls and can resume', async () => 
     const worktreeRoot = await mkdtemp(join(tmpdir(), `loop-pr-description-${mode}-trees-`));
     const { root, workItem } = await repoFixture({
       config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
   phases: ['gate', 'review', 'pr-description'],
 };
 `,
     });
     const binDir = await mkdtemp(join(tmpdir(), `loop-pr-description-${mode}-`));
-    await writeFile(
-      join(binDir, 'claude'),
-      `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *'Take on the role of a senior developer'*)
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[]}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Write \`'*'/pr.md'*)
-    attempt=1
-    if [ -f "$FIXTURE_DESCRIPTION_ATTEMPTS" ]; then attempt=$(($(cat "$FIXTURE_DESCRIPTION_ATTEMPTS") + 1)); fi
-    printf '%s\\n' "$attempt" > "$FIXTURE_DESCRIPTION_ATTEMPTS"
-    if [ "$attempt" -ge 2 ]; then
-      printf '%s\\n\\n%s\\n' 'Title: Resumed description' 'The description is valid.' > "$FIXTURE_PR_PATH"
-    elif [ "$DESCRIPTION_MODE" = malformed ]; then
-      printf '%s\\n' 'not a valid PR description' > "$FIXTURE_PR_PATH"
-    fi
-    ;;
-esac
+    await stubCommand(
+      binDir,
+      'claude',
+      `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+} else if (prompt.includes('Write ' + String.fromCharCode(96)) && prompt.includes('pr.md')) {
+  const attempts = process.env.FIXTURE_DESCRIPTION_ATTEMPTS;
+  const attempt = existsSync(attempts) ? Number(readFileSync(attempts, 'utf8')) + 1 : 1;
+  writeFileSync(attempts, String(attempt) + '\\n');
+  if (attempt >= 2) {
+    writeFileSync(process.env.FIXTURE_PR_PATH, 'Title: Resumed description\\n\\nThe description is valid.\\n');
+  } else if (process.env.DESCRIPTION_MODE === 'malformed') {
+    writeFileSync(process.env.FIXTURE_PR_PATH, 'not a valid PR description\\n');
+  }
+}
 `,
-      { mode: 0o755 },
     );
 
     const originalPath = process.env.PATH;
@@ -4364,7 +4465,7 @@ esac
     const originalExitCode = process.exitCode;
     const original = console.log;
     console.log = () => {};
-    process.env.PATH = `${binDir}:${originalPath}`;
+    process.env.PATH = `${binDir}${delimiter}${originalPath}`;
     process.env.DESCRIPTION_MODE = mode;
     process.env.FIXTURE_DESCRIPTION_ATTEMPTS = join(root, 'description-attempts');
     process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
@@ -4405,29 +4506,28 @@ test('a review that advances HEAD is rejected before its verdict is approved', a
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate', 'review'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *'Take on the role of a senior developer'*)
-    printf '%s\\n' mutated > "$FIXTURE_WORKTREE/review-mutation.txt"
-    git -C "$FIXTURE_WORKTREE" add review-mutation.txt
-    git -C "$FIXTURE_WORKTREE" commit -m 'chore: mutate during review'
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[],"nits":[]}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Push to '*)
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(join(process.env.FIXTURE_WORKTREE, 'review-mutation.txt'), 'mutated\\n');
+  execFileSync('git', ['add', 'review-mutation.txt'], { cwd: process.env.FIXTURE_WORKTREE });
+  execFileSync('git', ['commit', '-m', 'chore: mutate during review'], { cwd: process.env.FIXTURE_WORKTREE });
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -4436,7 +4536,7 @@ esac
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
   process.env.FIXTURE_WORKTREE = join(worktreeRoot, 'ss-demo-feature');
   let summary;
@@ -4472,31 +4572,30 @@ test('a reviewer mutation forces the completed gate to run again before resume a
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate', 'review'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *'Take on the role of a senior developer'*)
-    if [ ! -f "$FIXTURE_WORKTREE/review-mutation.txt" ]; then
-      printf '%s\\n' mutated > "$FIXTURE_WORKTREE/review-mutation.txt"
-      git -C "$FIXTURE_WORKTREE" add review-mutation.txt
-      git -C "$FIXTURE_WORKTREE" commit -m 'chore: mutate during review'
-    fi
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[],"nits":[]}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Push to '*)
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Take on the role of a senior developer')) {
+  if (!existsSync(join(process.env.FIXTURE_WORKTREE, 'review-mutation.txt'))) {
+    writeFileSync(join(process.env.FIXTURE_WORKTREE, 'review-mutation.txt'), 'mutated\\n');
+    execFileSync('git', ['add', 'review-mutation.txt'], { cwd: process.env.FIXTURE_WORKTREE });
+    execFileSync('git', ['commit', '-m', 'chore: mutate during review'], { cwd: process.env.FIXTURE_WORKTREE });
+  }
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -4505,7 +4604,7 @@ esac
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
   process.env.FIXTURE_WORKTREE = join(worktreeRoot, 'ss-demo-feature');
   let firstSummary;
@@ -4539,8 +4638,8 @@ test('setup runs in a new worktree before the first phase', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ['echo setup > setup-marker'],
-  gate: ['test -f setup-marker'],
+  setup: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').writeFileSync('setup-marker', 'setup\\n')`] })}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').existsSync('setup-marker') || process.exit(1)`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4562,8 +4661,8 @@ test('setup runs in a fresh worktree for an existing branch', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ['echo setup > setup-marker'],
-  gate: ['test -f setup-marker'],
+  setup: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').writeFileSync('setup-marker', 'setup\\n')`] })}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').existsSync('setup-marker') || process.exit(1)`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4588,7 +4687,7 @@ test('a failing setup command aborts before any phase runs', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ['false'],
+  setup: [{ argv: ['node', '-e', 'process.exit(1)'] }],
   gate: ['echo should-not-run'],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -4598,7 +4697,7 @@ test('a failing setup command aborts before any phase runs', async () => {
 
   await assert.rejects(
     runLoop({ args: { taskFile: workItem, cwd: root, yes: true } }),
-    /Worktree setup failed for `false`/,
+    /Worktree setup failed for `node -e process\.exit\(1\)`/,
   );
   await assert.rejects(readFile(join(root, '.loop/runs/ss-demo-feature/gate.log')), { code: 'ENOENT' });
 });
@@ -4607,8 +4706,8 @@ test('setup is skipped when resuming a reused worktree', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ['echo setup >> setup-count'],
-  gate: ['test "$(wc -l < setup-count)" -eq 1'],
+  setup: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').appendFileSync('setup-count', 'setup\\n')`] })}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `if (require('node:fs').readFileSync('setup-count', 'utf8') !== 'setup\\n') process.exit(1)`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4632,8 +4731,8 @@ test('setup is skipped during a dry run', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ['echo setup > setup-marker'],
-  gate: ['true'],
+  setup: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').writeFileSync('setup-marker', 'setup\\n')`] })}],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -4656,19 +4755,19 @@ test('an implement phase with no commit stalls and points to its log', async () 
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', '');
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -4690,19 +4789,19 @@ test('a phase with only head-advanced stalls without a commit', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: [{ name: 'commit-only', kind: 'agent', prompt: 'implement', postconditions: ['head-advanced'] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', '');
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -4723,7 +4822,7 @@ test('resume recognizes a manual commit from the stalled phase baseline', async 
     config: `export default {
   adapters: {
     recorder: {
-      command: () => ({ command: 'sh', args: ['-c', ${JSON.stringify(`printf x >> ${attemptsPath}`)}] }),
+      command: () => ({ command: process.execPath, args: ['-e', ${JSON.stringify(`require('node:fs').appendFileSync(${JSON.stringify(attemptsPath)}, 'x')`)}] }),
     },
   },
   engines: { default: 'recorder' },
@@ -4779,23 +4878,23 @@ test('an implement phase that leaves edits uncommitted stalls', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    "#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync('changed.txt', 'changed\\n');\n",
-    { mode: 0o755 },
+  await stubCommand(
+    binDir,
+    'claude',
+    "import { writeFileSync } from 'node:fs';\nwriteFileSync('changed.txt', 'changed\\n');\n",
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   const originalExitCode = process.exitCode;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -4812,13 +4911,20 @@ test('an implement phase that leaves edits uncommitted stalls', async () => {
 test('resume with a note re-drives only the stalled phase and records it in the prompt hash', async () => {
   const promptCapture = join(await mkdtemp(join(tmpdir(), 'loop-prompts-')), 'prompts.txt');
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
-  const agentScript = `prompt=$1
-printf '%s\\n---\\n' "$prompt" >> ${JSON.stringify(promptCapture)}
-if [ ! -f changed.txt ]; then printf 'changed\\n' > changed.txt; fi
-case "$prompt" in *'commit and stop'*) git add changed.txt && git commit -m 'fix: finish implementation' >/dev/null ;; esac`;
+  const agentScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+const prompt = process.argv[1];
+fs.appendFileSync(${JSON.stringify(promptCapture)}, prompt + '\\n---\\n');
+if (!fs.existsSync('changed.txt')) fs.writeFileSync('changed.txt', 'changed\\n');
+if (prompt.includes('commit and stop')) {
+  git('add', 'changed.txt');
+  git('commit', '-m', 'fix: finish implementation');
+}
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command({ prompt }) { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(agentScript)}, 'note-agent', prompt] }; } } },
+  adapters: { mytool: { command({ prompt }) { return { command: process.execPath, args: ['-e', ${JSON.stringify(agentScript)}, prompt] }; } } },
   engines: { default: 'mytool' },
   phases: ['implement', 'docs'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -4875,10 +4981,12 @@ test('operator notes prefer --note over --note-file and reject blank input', asy
 
 test('--from with a note re-runs an already completed phase', async () => {
   const promptCapture = join(await mkdtemp(join(tmpdir(), 'loop-prompts-')), 'from-prompts.txt');
-  const agentScript = `printf '%s\\n---\\n' "$1" >> ${JSON.stringify(promptCapture)}`;
+  const agentScript = `
+require('node:fs').appendFileSync(${JSON.stringify(promptCapture)}, process.argv[1] + '\\n---\\n');
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command({ prompt }) { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(agentScript)}, 'from-agent', prompt] }; } } },
+  adapters: { mytool: { command({ prompt }) { return { command: process.execPath, args: ['-e', ${JSON.stringify(agentScript)}, prompt] }; } } },
   engines: { default: 'mytool' },
   phases: ['docs'],
   worktrees: false,
@@ -4905,19 +5013,19 @@ test('an implement phase that only prints text stalls', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/bin/sh\necho "could not complete"\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', "if (process.argv[2] !== '--version') console.log('could not complete');");
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -4935,26 +5043,28 @@ test('a silent code phase that commits completes normally', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-printf 'committed\\n' > committed.txt
-git add committed.txt
-git commit -m 'feat: silent implementation' >/dev/null
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+writeFileSync('committed.txt', 'committed\\n');
+execFileSync('git', ['add', 'committed.txt']);
+execFileSync('git', ['commit', '-m', 'feat: silent implementation']);
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5043,38 +5153,37 @@ test('an address phase that commits its fix completes normally', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *"Machine-readable verdict"*)
-    verdict_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*write this JSON to \`\\([^\`]*\\)\`.*/\\1/p')
-    case "$prompt" in
-      *"round 2 of"*) printf '%s' '{"verdict":"APPROVED","blocking":[]}' > "$verdict_path" ;;
-      *) printf '%s' '{"verdict":"CHANGES_REQUESTED","blocking":[{"file":"src/x.mjs","line":1,"issue":"fix it"}]}' > "$verdict_path" ;;
-    esac
-    ;;
-  *)
-    printf 'fixed\\n' > fixed.txt
-    git add fixed.txt
-    git commit -m 'fix: address finding' >/dev/null
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Machine-readable verdict')) {
+  const approved = prompt.includes('round 2 of');
+  writeFileSync(prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1], JSON.stringify(approved
+    ? { verdict: 'APPROVED', blocking: [] }
+    : { verdict: 'CHANGES_REQUESTED', blocking: [{ file: 'src/x.mjs', line: 1, issue: 'fix it' }] }));
+} else {
+  writeFileSync('fixed.txt', 'fixed\\n');
+  execFileSync('git', ['add', 'fixed.txt']);
+  execFileSync('git', ['commit', '-m', 'fix: address finding']);
+}
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5109,17 +5218,17 @@ test('an address phase with a written rebuttal may complete without a commit', a
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 if (prompt.includes('Machine-readable verdict')) {
   const verdictPath = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
@@ -5132,12 +5241,11 @@ if (prompt.includes('Machine-readable verdict')) {
   writeFileSync(rebuttalPath, 'The finding does not apply.\\n');
 }
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5154,17 +5262,17 @@ test('an address phase with findings but no fix or rebuttal stalls', async () =>
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 if (prompt.includes('Machine-readable verdict')) {
   const verdictPath = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
@@ -5174,13 +5282,12 @@ if (prompt.includes('Machine-readable verdict')) {
   }));
 }
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5198,7 +5305,7 @@ test('an inline repair with only head-advanced-or-rebuttal stalls without a fix 
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: [{
     name: 'check',
     kind: 'agent',
@@ -5217,10 +5324,10 @@ test('an inline repair with only head-advanced-or-rebuttal stalls without a fix 
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 if (prompt.includes('Machine-readable verdict')) {
   const verdictPath = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
@@ -5230,13 +5337,12 @@ if (prompt.includes('Machine-readable verdict')) {
   }));
 }
 `,
-    { mode: 0o755 },
   );
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5254,18 +5360,18 @@ test('a non-code phase may complete without output or changes', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['docs'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', '');
   const originalPath = process.env.PATH;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5512,7 +5618,7 @@ test('a cap reached with outstanding findings checkpoints the owed repair', asyn
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   maxRounds: 1,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -5520,24 +5626,23 @@ test('a cap reached with outstanding findings checkpoints the owed repair', asyn
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 if (prompt.includes('Machine-readable verdict')) {
   const verdictPath = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
   writeFileSync(verdictPath, JSON.stringify({ verdict: 'CHANGES_REQUESTED', blocking: [{ file: 'src/x.mjs', line: 1, issue: 'fix it' }] }));
 }
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -5558,7 +5663,7 @@ test('a resumed repair reruns the agent when HEAD is still the reviewed tree', a
   const attemptsPath = join(await mkdtemp(join(tmpdir(), 'loop-attempts-')), 'count');
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   maxRounds: 1,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -5566,10 +5671,10 @@ test('a resumed repair reruns the agent when HEAD is still the reviewed tree', a
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 const prompt = process.argv.includes('-p') ? readFileSync(0, 'utf8') : null;
 if (prompt?.includes('Machine-readable verdict')) {
@@ -5580,14 +5685,13 @@ if (prompt?.includes('Machine-readable verdict')) {
   execFileSync('git', ['commit', '--allow-empty', '-m', 'fix: address findings']);
 }
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   try {
     const first = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
     assert.equal(first.stalled.reason, 'round cap reached');
@@ -5685,7 +5789,7 @@ test('a configured remote is used and validated before the run starts', async ()
   const trees = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   remote: 'upstream',
   worktreeRoot: ${JSON.stringify(trees)},
 };
@@ -5778,13 +5882,18 @@ test('a failing gate stalls the run and exits non-zero', async () => {
 
 test('a failing gate uses its bounded repair transition and re-gates', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
-  const repairScript =
-    "printf 'fixed\\n' > gate-fixed\ngit add gate-fixed && git commit -m 'fix: repair gate' >/dev/null";
+  const repairScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+fs.writeFileSync('gate-fixed', 'fixed\\n');
+git('add', 'gate-fixed');
+git('commit', '-m', 'fix: repair gate');
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command() { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(repairScript)}] }; } } },
+  adapters: { mytool: { command() { return { command: process.execPath, args: ['-e', ${JSON.stringify(repairScript)}] }; } } },
   engines: { default: 'mytool' },
-  gate: ['test -f gate-fixed'],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', "require('node:fs').existsSync('gate-fixed') || process.exit(1)"] })}],
   phases: [{ name: 'gate', repair: [{ name: 'fix-gate', kind: 'agent', role: 'repair', prompt: 'fix-gate', permissions: ['write-worktree'], postconditions: ['clean-tree', 'head-advanced'] }] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -5814,16 +5923,19 @@ test('a failing gate uses its bounded repair transition and re-gates', async () 
 test('a resumed gate repair starts at its saved repair checkpoint before re-gating', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const eventLog = join(await mkdtemp(join(tmpdir(), 'loop-events-')), 'events.log');
-  const repairScript = [
-    `printf 'repair\\n' >> ${JSON.stringify(eventLog)}`,
-    'printf fixed > gate-fixed',
-    "git add gate-fixed && git commit -m 'fix: repair gate' >/dev/null",
-  ].join('\n');
+  const repairScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+fs.appendFileSync(${JSON.stringify(eventLog)}, 'repair\\n');
+fs.writeFileSync('gate-fixed', 'fixed');
+git('add', 'gate-fixed');
+git('commit', '-m', 'fix: repair gate');
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command() { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(repairScript)}] }; } } },
+  adapters: { mytool: { command() { return { command: process.execPath, args: ['-e', ${JSON.stringify(repairScript)}] }; } } },
   engines: { default: 'mytool' },
-  gate: [${JSON.stringify(`printf 'gate\\n' >> ${eventLog}; test -f gate-fixed`)}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').appendFileSync(${JSON.stringify(eventLog)}, 'gate\\n'); require('node:fs').existsSync('gate-fixed') || process.exit(1)`] })}],
   phases: [{ name: 'gate', repair: [{ name: 'fix-gate', kind: 'agent', role: 'repair', prompt: 'fix-gate', permissions: ['write-worktree'], postconditions: ['clean-tree', 'head-advanced'] }] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -5861,21 +5973,25 @@ test('a resumed gate repair starts at its saved repair checkpoint before re-gati
 test('a noted completed phase invalidates downstream gate and review attestations', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const gateLog = join(await mkdtemp(join(tmpdir(), 'loop-events-')), 'gates.log');
-  const agentScript = [
-    'prompt=$1',
-    `case "$prompt" in *'Take on the role of a senior developer'*)`,
-    "  verdict_path=$(printf '%s\\n' \"$prompt\" | sed -n 's/.*write this JSON to `\\([^`]*\\)`.*/\\1/p')",
-    '  printf \'%s\\n\' \'{"verdict":"APPROVED","blocking":[]}\' > "$verdict_path"',
-    '  ;;',
-    `*'second implementation'*) printf implemented > second.txt; git add second.txt && git commit -m 'feat: implement fixture' >/dev/null ;;`,
-    "*) printf implemented > first.txt; git add first.txt && git commit -m 'feat: implement fixture' >/dev/null ;;",
-    'esac',
-  ].join('\n');
+  const agentScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+const prompt = process.argv[1];
+if (prompt.includes('Take on the role of a senior developer')) {
+  const path = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
+  fs.writeFileSync(path, JSON.stringify({ verdict: 'APPROVED', blocking: [] }));
+} else {
+  const file = prompt.includes('second implementation') ? 'second.txt' : 'first.txt';
+  fs.writeFileSync(file, 'implemented');
+  git('add', file);
+  git('commit', '-m', 'feat: implement fixture');
+}
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command({ prompt }) { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(agentScript)}, 'note-agent', prompt] }; } } },
+  adapters: { mytool: { command({ prompt }) { return { command: process.execPath, args: ['-e', ${JSON.stringify(agentScript)}, prompt] }; } } },
   engines: { default: 'mytool' },
-  gate: [${JSON.stringify(`printf 'gate\\n' >> ${gateLog}`)}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').appendFileSync(${JSON.stringify(gateLog)}, 'gate\\n')`] })}],
   phases: ['implement', 'gate', 'review'],
   maxRounds: 1,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -5919,22 +6035,26 @@ test('a noted completed phase invalidates downstream gate and review attestation
 test('--resume --from reruns a completed implement phase and clears downstream state without a note', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const gateLog = join(await mkdtemp(join(tmpdir(), 'loop-events-')), 'gates.log');
-  const agentScript = [
-    'prompt=$1',
-    'case "$prompt" in *\'Take on the role of a senior developer\'*)',
-    "  verdict_path=$(printf '%s\\n' \"$prompt\" | sed -n 's/.*write this JSON to `\\([^`]*\\)`.*/\\1/p')",
-    '  printf \'%s\\n\' \'{"verdict":"APPROVED","blocking":[]}\' > "$verdict_path"',
-    '  ;;',
-    "*'documentation-as-built pass'*) ;;",
-    '*) if test -f second.txt; then exit 1; elif test -f first.txt; then file=second.txt; else file=first.txt; fi',
-    '   printf implemented > "$file"; git add "$file" && git commit -m \'feat: implement fixture\' >/dev/null ;;',
-    'esac',
-  ].join('\n');
+  const agentScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+const prompt = process.argv[1];
+if (prompt.includes('Take on the role of a senior developer')) {
+  const path = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
+  fs.writeFileSync(path, JSON.stringify({ verdict: 'APPROVED', blocking: [] }));
+} else if (!prompt.includes('documentation-as-built pass')) {
+  if (fs.existsSync('second.txt')) process.exit(1);
+  const file = fs.existsSync('first.txt') ? 'second.txt' : 'first.txt';
+  fs.writeFileSync(file, 'implemented');
+  git('add', file);
+  git('commit', '-m', 'feat: implement fixture');
+}
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command({ prompt }) { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(agentScript)}, 'from-agent', prompt] }; } } },
+  adapters: { mytool: { command({ prompt }) { return { command: process.execPath, args: ['-e', ${JSON.stringify(agentScript)}, prompt] }; } } },
   engines: { default: 'mytool' },
-  gate: [${JSON.stringify(`printf 'gate\\n' >> ${gateLog}`)}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `require('node:fs').appendFileSync(${JSON.stringify(gateLog)}, 'gate\\n')`] })}],
   phases: ['implement', 'docs', 'gate', 'review'],
   maxRounds: 1,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -6002,26 +6122,26 @@ test('--resume --from reruns a completed implement phase and clears downstream s
 
 test('a noted review rerun clears nested repair baselines before addressing findings', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
-  const agentScript = [
-    'prompt=$1',
-    'if printf "%s" "$prompt" | grep -q "Machine-readable verdict"; then',
-    "  verdict_path=$(printf '%s\\n' \"$prompt\" | sed -n 's/.*write this JSON to `\\([^`]*\\)`.*/\\1/p')",
-    '  if printf "%s" "$prompt" | grep -q "round 2 of"; then',
-    `    printf '%s\\n' '{"verdict":"APPROVED","blocking":[]}' > "$verdict_path"`,
-    '  else',
-    `    printf '%s\\n' '{"verdict":"CHANGES_REQUESTED","blocking":[{"file":"src/x.mjs","line":1,"issue":"fix it"}]}' > "$verdict_path"`,
-    '  fi',
-    'elif test -f repair.txt; then',
-    '  :',
-    'else',
-    "  printf repaired > repair.txt; git add repair.txt && git commit -m 'fix: address finding' >/dev/null",
-    'fi',
-  ].join('\n');
+  const agentScript = `
+const fs = require('node:fs');
+const git = (...args) => require('node:child_process').execFileSync('git', args);
+const prompt = process.argv[1];
+if (prompt.includes('Machine-readable verdict')) {
+  const path = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
+  fs.writeFileSync(path, JSON.stringify(prompt.includes('round 2 of')
+    ? { verdict: 'APPROVED', blocking: [] }
+    : { verdict: 'CHANGES_REQUESTED', blocking: [{ file: 'src/x.mjs', line: 1, issue: 'fix it' }] }));
+} else if (!fs.existsSync('repair.txt')) {
+  fs.writeFileSync('repair.txt', 'repaired');
+  git('add', 'repair.txt');
+  git('commit', '-m', 'fix: address finding');
+}
+`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command({ prompt }) { return { command: '/bin/sh', args: ['-c', ${JSON.stringify(agentScript)}, 'review-agent', prompt] }; } } },
+  adapters: { mytool: { command({ prompt }) { return { command: process.execPath, args: ['-e', ${JSON.stringify(agentScript)}, prompt] }; } } },
   engines: { default: 'mytool' },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   maxRounds: 2,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -6053,9 +6173,9 @@ test('a gate repair cap stalls with the last gate output', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  adapters: { mytool: { command() { return { command: '/bin/sh', args: ['-c', ''] }; } } },
+  adapters: { mytool: { command() { return { command: process.execPath, args: ['-e', ''] }; } } },
   engines: { default: 'mytool' },
-  gate: ['printf last-gate >&2; exit 1'],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.error('last-gate'); process.exit(1)`] })}],
   phases: [{ name: 'gate', repair: [{ name: 'fix-gate', kind: 'agent', role: 'repair', prompt: 'fix-gate', permissions: ['write-worktree'], postconditions: ['clean-tree'] }] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6080,7 +6200,7 @@ test('a gate repair cap stalls with the last gate output', async () => {
 test('gate commands run through a shell so quoting and && survive', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['test "a b" = "a b" && node -e "process.exit(0)"'],
+  gate: [{ posix: 'test "a b" = "a b" && node -e "process.exit(0)"', cmd: 'if "a b"=="a b" (echo matched && node -e "process.exit(0)") else exit /b 1' }],
   worktreeRoot: ${JSON.stringify(await mkdtemp(join(tmpdir(), 'loop-trees-')))},
 };
 `,
@@ -6172,11 +6292,25 @@ test('setup commands accept argv entries and run without a shell', async () => {
 
 test('configured shell runs setup and gate commands', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
+  const bin = await mkdtemp(join(tmpdir(), 'loop-shell-'));
+  const shell = await stubCommand(
+    bin,
+    'fixture-shell',
+    `
+if (process.argv[2] !== '-c') process.exit(2);
+const { writeFileSync, readFileSync } = await import('node:fs');
+if (process.argv[3] === 'write fixture marker') {
+  writeFileSync('shell-marker', 'setup');
+} else if (process.argv[3] !== 'check fixture marker' || readFileSync('shell-marker', 'utf8') !== 'setup') {
+  process.exit(1);
+}
+`,
+  );
   const { root, workItem } = await repoFixture({
     config: `export default {
-  shell: 'bash',
-  setup: ['[[ "setup" == "setup" ]] && printf setup > shell-marker'],
-  gate: ['[[ -f shell-marker ]] && [[ "$(cat shell-marker)" == setup ]]'],
+  shell: ${JSON.stringify(shell)},
+  setup: ['write fixture marker'],
+  gate: ['check fixture marker'],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6197,7 +6331,7 @@ test('configured shell runs setup and gate commands', async () => {
 test('a normal run writes a schema-versioned manifest', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(await mkdtemp(join(tmpdir(), 'loop-trees-')))},
 };
@@ -6232,10 +6366,10 @@ test('a normal run writes a reproducibility snapshot at start', async () => {
     },
   },
   engines: { default: 'mytool' },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: [
     { name: 'work', kind: 'agent', prompt: 'implement', postconditions: [] },
-    { name: 'checks', kind: 'gate', commands: ['true'] },
+    { name: 'checks', kind: 'gate', commands: [{ argv: ['node', '-e', 'process.exit(0)'] }] },
   ],
   worktrees: false,
 };
@@ -6265,8 +6399,8 @@ test('a normal run writes a reproducibility snapshot at start', async () => {
   });
   assert.deepEqual(snapshot.engineVersions, { mytool: 'mytool 1.2.3' });
   assert.deepEqual(snapshot.gateDefinitions, {
-    default: ['true'],
-    phases: [{ name: 'checks', commands: ['true'] }],
+    default: [{ argv: ['node', '-e', 'process.exit(0)'] }],
+    phases: [{ name: 'checks', commands: [{ argv: ['node', '-e', 'process.exit(0)'] }] }],
   });
   assert.equal(snapshot.environment.nodeVersion, process.version);
   assert.equal(snapshot.environment.platform, process.platform);
@@ -6305,44 +6439,39 @@ test('an approving reviewer after a failed repair gate stalls cleanly', async ()
   const reviewMarker = `review-one-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['test ! -f ${reviewMarker}'],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `if (require('node:fs').existsSync(${JSON.stringify(reviewMarker)})) process.exit(1)`] })}],
   phases: ['gate', 'review', 'address'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-if [ "$1" = '--version' ]; then
-  exit 0
-fi
-prompt=$(cat)
-case "$prompt" in
-  *"Machine-readable verdict"*)
-    verdict_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*write this JSON to \`\\([^\`]*\\)\`.*/\\1/p')
-    if test -f "$FIXTURE_WORKTREE/${reviewMarker}"; then
-      printf '%s' '{"verdict":"APPROVED","blocking":[]}' > "$verdict_path"
-    else
-      printf '%s' '{"verdict":"CHANGES_REQUESTED","blocking":[{"file":"src/x.mjs","line":1,"issue":"fix it"}]}' > "$verdict_path"
-    fi
-    ;;
-  *)
-    : > "$FIXTURE_WORKTREE/${reviewMarker}"
-    git -C "$FIXTURE_WORKTREE" add ${reviewMarker}
-    git -C "$FIXTURE_WORKTREE" commit -m 'fix: preserve failed repair gate' >/dev/null
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+const cwd = process.env.FIXTURE_WORKTREE;
+const marker = '${reviewMarker}';
+if (prompt.includes('Machine-readable verdict')) {
+  const blocking = existsSync(join(cwd, marker)) ? [] : [{ file: 'src/x.mjs', line: 1, issue: 'fix it' }];
+  writeFileSync(prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1], JSON.stringify({ verdict: blocking.length ? 'CHANGES_REQUESTED' : 'APPROVED', blocking }));
+} else {
+  writeFileSync(join(cwd, marker), '');
+  execFileSync('git', ['add', marker], { cwd });
+  execFileSync('git', ['commit', '-m', 'fix: preserve failed repair gate'], { cwd });
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalWorktree = process.env.FIXTURE_WORKTREE;
   const originalExitCode = process.exitCode;
   let summary;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_WORKTREE = join(worktreeRoot, 'ss-demo-feature');
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, yes: true } });
@@ -6355,23 +6484,23 @@ esac
 
   assert.equal(summary.stalled.phase, 'review');
   assert.equal(summary.stalled.reason, 'approval withheld: repair gate remains failing');
-  assert.match(summary.stalled.output, new RegExp(`test ! -f ${reviewMarker}`));
+  assert.match(summary.stalled.output, new RegExp(reviewMarker));
 });
 
 test('a read-only reviewer stalls when it changes a worktree file', async () => {
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review'],
   worktrees: false,
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 if (process.argv[2] === '--version') process.exit(0);
@@ -6380,14 +6509,13 @@ const worktree = process.env.FIXTURE_WORKTREE;
 writeFileSync(join(worktree, 'review-tampered.txt'), 'must be rejected');
 writeFileSync(verdictPath, JSON.stringify({ verdict: 'APPROVED', blocking: [] }));
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalWorktree = process.env.FIXTURE_WORKTREE;
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_WORKTREE = root;
   console.log = () => {};
   let summary;
@@ -6410,7 +6538,7 @@ test('a reviewer cannot consume a stale approval from the same round', async () 
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6422,21 +6550,20 @@ test('a reviewer cannot consume a stale approval from the same round', async () 
   await writeFile(verdictPath, '{"verdict":"APPROVED","blocking":[]}');
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync, readFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync, readFileSync } from 'node:fs';
 const prompt = process.argv.includes('--version') ? '' : readFileSync(0, 'utf8');
 const path = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
 writeFileSync(path, JSON.stringify({ verdict: 'CHANGES_REQUESTED', blocking: [{ issue: 'fix it' }] }));
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = () => {};
   let summary;
   try {
@@ -6460,7 +6587,7 @@ test('a silent reviewer stalls instead of consuming a stale verdict', async () =
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6471,12 +6598,12 @@ test('a silent reviewer stalls instead of consuming a stale verdict', async () =
   await writeFile(join(runDir, 'verdict-round-1.json'), '{"verdict":"APPROVED","blocking":[]}');
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', '');
 
   const originalPath = process.env.PATH;
   const originalLog = console.log;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = () => {};
   try {
     await assert.rejects(
@@ -6511,7 +6638,7 @@ test('switching engines drops the configured model and effort (they are vendor-s
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'sonnet', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6536,7 +6663,7 @@ test('--engine keeps the configured model and effort when the engine is unchange
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'sonnet', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6558,7 +6685,7 @@ test('--model and --effort override the default engine model and effort', async 
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'sonnet', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6580,7 +6707,7 @@ test('--engine and --model together select a new engine and its model', async ()
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'sonnet', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6609,7 +6736,7 @@ test('switching engines drops model and effort from name-less phase entries that
     'review-security': { effort: 'max' },
   },
   reviewRoles: ['security'],
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement', 'docs', 'gate', 'review'],
   worktrees: false,
 };
@@ -6684,7 +6811,7 @@ test('a dry-run resume uses configured agent settings instead of persisted setti
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'new-model', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6706,13 +6833,18 @@ test('a dry-run resume uses configured agent settings instead of persisted setti
 });
 
 test('a supplied config file replaces the repository config', async () => {
-  const { root } = await repoFixture({ config: "export default { gate: ['false'] };\n" });
+  const { root } = await repoFixture({
+    config: "export default { gate: [{ argv: ['node', '-e', 'process.exit(1)'] }] };\n",
+  });
   const suppliedConfig = join(await mkdtemp(join(tmpdir(), 'loop-config-')), 'loop.config.mjs');
-  await writeFile(suppliedConfig, "export default { gate: ['true'], phases: ['gate'], maxRounds: 7 };\n");
+  await writeFile(
+    suppliedConfig,
+    "export default { gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], phases: ['gate'], maxRounds: 7 };\n",
+  );
 
   const config = await loadConfig(root, {}, suppliedConfig);
 
-  assert.deepEqual(config.gate, ['true']);
+  assert.deepEqual(config.gate, [{ argv: ['node', '-e', 'process.exit(0)'] }]);
   assert.deepEqual(config.phases, ['gate']);
   assert.equal(config.maxRounds, 7);
 });
@@ -6722,7 +6854,7 @@ test('a supplied config overrides saved agent settings and phase list on resume'
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'repository-model', effort: 'high' } },
-  gate: ['false'],
+  gate: [{ argv: ['node', '-e', 'process.exit(1)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6733,7 +6865,7 @@ test('a supplied config overrides saved agent settings and phase list on resume'
     suppliedConfig,
     `export default {
   engines: { default: { name: 'codex', model: 'override-model', effort: 'medium' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['gate', 'review'],
   maxRounds: 5,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -6758,7 +6890,7 @@ test('a supplied config overrides saved agent settings and phase list on resume'
 
   const output = lines.join('\n');
   assert.match(output, /phases    : gate → review/);
-  assert.match(output, /would run: true/);
+  assert.match(output, /would run: node -e process\.exit\(0\)/);
   assert.match(output, /engine: codex\s+model: override-model\s+effort: medium/);
   assert.match(output, /review \(round 1\/5\)/);
 });
@@ -6768,7 +6900,7 @@ test('a supplied resume config is snapshot in run state', async () => {
   const suppliedConfig = join(await mkdtemp(join(tmpdir(), 'loop-config-')), 'resume.config.mjs');
   await writeFile(
     suppliedConfig,
-    "export default { gate: ['true'], phases: ['gate'], maxRounds: 7, worktrees: false };\n",
+    "export default { gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], phases: ['gate'], maxRounds: 7, worktrees: false };\n",
   );
   const branch = 'feat/ss-demo-feature';
   await git(root, 'branch', branch);
@@ -6785,7 +6917,7 @@ test('a supplied resume config is snapshot in run state', async () => {
   const override = resumedState.data.configOverrides.at(-1);
   assert.deepEqual(resumedState.data.agentSettings, {});
   assert.equal(override.path, suppliedConfig);
-  assert.deepEqual(override.values.gate, ['true']);
+  assert.deepEqual(override.values.gate, [{ argv: ['node', '-e', 'process.exit(0)'] }]);
   assert.deepEqual(override.values.phases, ['gate']);
   assert.equal(override.values.maxRounds, 7);
 });
@@ -6811,7 +6943,7 @@ test('a dry-run resume config does not consume a saved branch or worktree', asyn
   const suppliedConfig = join(await mkdtemp(join(tmpdir(), 'loop-config-')), 'resume.config.mjs');
   await writeFile(
     suppliedConfig,
-    "export default { branchPrefix: 'feat/other-', gate: ['true'], phases: ['gate'], worktrees: false };\n",
+    "export default { branchPrefix: 'feat/other-', gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], phases: ['gate'], worktrees: false };\n",
   );
 
   const summary = await runLoop({
@@ -6850,7 +6982,7 @@ test('resume can override saved engines and records the change in state and phas
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'new-model', effort: 'xhigh' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6861,12 +6993,12 @@ test('resume can override saved engines and records the change in state and phas
     agentSettings: { implement: { name: 'claude', model: 'saved-model', effort: 'low' } },
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'agy'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'agy', '');
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   const lines = [];
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = (message) => lines.push(String(message));
   try {
     await runLoop({
@@ -6896,7 +7028,7 @@ test('a resume engine override applies --model and --effort to the new engine', 
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'new-model', effort: 'xhigh' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6907,12 +7039,12 @@ test('a resume engine override applies --model and --effort to the new engine', 
     agentSettings: { implement: { name: 'claude', model: 'saved-model', effort: 'low' } },
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'agy'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'agy', '');
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   const lines = [];
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = (message) => lines.push(String(message));
   try {
     await runLoop({
@@ -6951,7 +7083,7 @@ test('a resume engine override rejects an effort the new engine cannot honor', a
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'new-model', effort: 'xhigh' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -6962,9 +7094,9 @@ test('a resume engine override rejects an effort the new engine cannot honor', a
     agentSettings: { implement: { name: 'claude', model: 'saved-model', effort: 'low' } },
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'agy'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'agy', '');
   const originalPath = process.env.PATH;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   try {
     // agy supports low/medium/high, so xhigh must be rejected before any phase runs.
     await assert.rejects(
@@ -6991,7 +7123,7 @@ test('a dry-run engine override cannot consume persisted agent settings', async 
     config: `export default {
   adapters: { mytool: { command: ({ prompt }) => ({ command: 'mytool', args: [prompt] }) } },
   engines: { default: 'claude' },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['implement'],
   worktrees: false,
 };
@@ -7087,13 +7219,13 @@ test('an unauthenticated GitHub CLI stalls publishing before it can push', async
   await state.save();
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'gh'), "#!/bin/sh\nprintf 'not authenticated\\n' >&2\nexit 1\n", { mode: 0o755 });
+  await stubCommand(binDir, 'gh', "console.error('not authenticated'); process.exit(1);");
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, resume: true, phases: ['publish'], yes: true } });
@@ -7118,26 +7250,25 @@ test('publishing stalls when the approved SHA has no gate receipt before its rev
   // refuse a SHA no gate ever exercised.
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'publish'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
 `,
   });
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *'Take on the role of a senior developer'*)
-    printf '%s\\n' '{"verdict":"APPROVED","blocking":[],"nits":[]}' > "$FIXTURE_VERDICT_PATH"
-    ;;
-  *'Push to '*)
-    ;;
-esac
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Take on the role of a senior developer')) {
+  writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [] }));
+}
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
@@ -7146,7 +7277,7 @@ esac
   const original = console.log;
   const lines = [];
   console.log = (message) => lines.push(String(message));
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FIXTURE_VERDICT_PATH = join(root, '.loop/runs/ss-demo-feature/verdict-round-1.json');
   let summary;
   try {
@@ -7247,13 +7378,13 @@ test('a resume through the publish phase stalls without a completed current-SHA 
   });
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
-  await writeFile(join(binDir, 'claude'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  await stubCommand(binDir, 'claude', '');
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
   const original = console.log;
   console.log = () => {};
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({ args: { taskFile: workItem, cwd: root, resume: true, phases: ['publish'], yes: true } });
@@ -7274,7 +7405,7 @@ test('a dry-run resume does not use persisted nested repair settings', async () 
   const { root, workItem } = await repoFixture({
     config: `export default {
   engines: { default: { name: 'claude', model: 'new-model', effort: 'high' } },
-  gate: ['true'],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
   phases: ['review', 'address'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -7352,26 +7483,25 @@ test('task file only mode derives slug and handles external repo dir', async () 
   assert.equal(summary.taskFile, externalRepo.workItem);
 
   const output = lines.join('\n');
-  assert.match(output, new RegExp(`task file : ${externalRepo.workItem}`));
-  assert.match(output, new RegExp(`Your task is described in \`${externalRepo.workItem}\``));
+  assert.ok(output.includes(`task file : ${externalRepo.workItem}`));
+  assert.ok(output.includes(`Your task is described in \`${externalRepo.workItem}\``));
   assert.notEqual(externalRepo.root, root);
 
-  const externalTaskRepo = await git(dirname(externalRepo.workItem), 'rev-parse', '--show-toplevel');
+  const externalTaskRepo = await new GitFacade(dirname(externalRepo.workItem)).toplevel();
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
   const capturedArgsFile = join(binDir, 'captured-args.json');
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(capturedArgsFile)}, JSON.stringify(process.argv));
 process.stdout.write('adapter args captured\\n');
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   try {
     await runLoop({
       args: { taskFile: externalRepo.workItem, cwd: root, phases: ['implement'], yes: true },
@@ -7404,19 +7534,18 @@ test('same-repository task file grants its source directory to the adapter', asy
 
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
   const capturedArgsFile = join(binDir, 'captured-args.json');
-  await writeFile(
-    join(binDir, 'claude'),
-    `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'claude',
+    `import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(capturedArgsFile)}, JSON.stringify(process.argv));
 process.stdout.write('adapter args captured\\n');
 `,
-    { mode: 0o755 },
   );
 
   const originalPath = process.env.PATH;
   const originalExitCode = process.exitCode;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   let summary;
   try {
     summary = await runLoop({
@@ -7637,7 +7766,7 @@ test('task-file - reads stdin, writes to RUN_DIR/task.md, and previews a fresh s
   assert.equal(previewStdin.readableEnded, true);
   assert.equal(await readFile(expectedPath, 'utf8'), 'spec from stdin\n');
   const resumedOutput = lines.join('\n');
-  assert.match(resumedOutput, new RegExp(`task file : ${expectedPath}`));
+  assert.ok(resumedOutput.includes(`task file : ${expectedPath}`));
 });
 
 test('task-file - with empty stdin throws an error', async () => {
@@ -7713,7 +7842,7 @@ test('stalled resume hints preserve a named real task-file identity', async () =
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root } = await repoFixture({
     config: `export default {
-  gate: ['false'],
+  gate: [{ argv: ['node', '-e', 'process.exit(1)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -7739,7 +7868,7 @@ test('stalled stdin resume hints use the saved name without the materialized pat
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root } = await repoFixture({
     config: `export default {
-  gate: ['false'],
+  gate: [{ argv: ['node', '-e', 'process.exit(1)'] }],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -7847,11 +7976,10 @@ test('a hermetic agent is wrapped by the configured runtime and recorded in the 
   const runtimeLog = join(await mkdtemp(join(tmpdir(), 'loop-hermetic-')), 'runtime.json');
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-hermetic-trees-'));
-  const runtimePath = join(binDir, 'fake-runtime');
-  await writeFile(
-    runtimePath,
-    `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+  await stubCommand(
+    binDir,
+    'fake-runtime',
+    `import { appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2);
 if (args[0] === 'rm' || args[0] === 'ps') process.exit(0);
@@ -7861,7 +7989,6 @@ const imageIndex = args.indexOf('fixture-image');
 const result = spawnSync(args[imageIndex + 1], args.slice(imageIndex + 2), { cwd: workdir, env: process.env, stdio: 'inherit' });
 process.exit(result.status ?? 1);
 `,
-    { mode: 0o755 },
   );
   const { root } = await repoFixture({
     config: `export default {
@@ -7885,7 +8012,7 @@ process.exit(result.status ?? 1);
   const originalPath = process.env.PATH;
   const originalRuntimeLog = process.env.FAKE_RUNTIME_LOG;
   const originalLog = console.log;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   process.env.FAKE_RUNTIME_LOG = runtimeLog;
   console.log = () => {};
   let summary;
@@ -8029,8 +8156,8 @@ test('--quiet hides setup and gate streams on the terminal but keeps them in log
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  setup: ["printf 'SETUP-%s\\n' SENTINEL"],
-  gate: ["printf 'GATE-%s\\n' SENTINEL"],
+  setup: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('SETUP-%s', 'SENTINEL')`] })}],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('GATE-%s', 'SENTINEL')`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -8054,7 +8181,7 @@ test('without --quiet, non-TTY output still streams raw gate output', async () =
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ["printf 'GATE-%s\\n' SENTINEL"],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('GATE-%s', 'SENTINEL')`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -8071,7 +8198,7 @@ test('config quiet: true is honored and --quiet disables the TUI on a TTY', asyn
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ["printf 'GATE-%s\\n' SENTINEL"],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('GATE-%s', 'SENTINEL')`] })}],
   phases: ['gate'],
   quiet: true,
   heartbeatMinutes: 0,
@@ -8096,7 +8223,7 @@ test('--no-quiet overrides config quiet: true', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ["printf 'GATE-%s\\n' SENTINEL"],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('GATE-%s', 'SENTINEL')`] })}],
   phases: ['gate'],
   quiet: true,
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
@@ -8113,7 +8240,7 @@ test('a stalled run under --quiet still prints the stall report with the output 
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
   const { root, workItem } = await repoFixture({
     config: `export default {
-  gate: ["printf 'STALL-%s\\n' TAIL; exit 1"],
+  gate: [${JSON.stringify({ argv: [process.execPath, '-e', `console.log('STALL-%s', 'TAIL'); process.exit(1)`] })}],
   phases: ['gate'],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
 };
@@ -8130,7 +8257,9 @@ test('a stalled run under --quiet still prints the stall report with the output 
 
 test('on-repeat requires a configured judge and preserves misconfiguration errors', async () => {
   for (const judge of [undefined, null, {}]) {
-    const { root } = await repoFixture({ config: `export default ${JSON.stringify({ gate: ['true'], judge })};` });
+    const { root } = await repoFixture({
+      config: `export default ${JSON.stringify({ gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], judge })};`,
+    });
     await assert.rejects(
       loadConfig(root, { judge: { onRepeat: 'continue' } }),
       judge == null

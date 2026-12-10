@@ -72,6 +72,7 @@ Quiet mode still prints:
 - phase banners, prefixed with `[HH:MM]`;
 - status lines such as skips, verdicts, and refusal reasons;
 - network loss and recovery notices from engines, setup, and gates;
+- engine usage-limit notices;
 - confirmation prompts;
 - the final summary or stall report, including its output tail.
 
@@ -91,6 +92,16 @@ Aloop reports each network incident once, as soon as the first diagnostic appear
 ```
 
 These notices leave the running command and its configured retry policy in control. aloop doesn't retry or pause on a network problem.
+
+Only an engine's own diagnostics count. Lines from files, diffs, or command output that an agent prints or reads are ignored, even when they quote a network error.
+
+When Codex or Claude reports a usage limit, aloop prints one notice with the reset time the engine gave, if any:
+
+```text
+[15:01] ⚠ usage: codex hit its usage limit. It resets at 6:25 PM; resume the run after the reset.
+```
+
+If the phase then fails, the stall reason names the usage limit rather than any network incident, for example `address failed: codex usage limit reached (...). Wait for the reset at 6:25 PM, then resume with: aloop --resume --name my-spec --from review`. aloop doesn't wait for the reset or switch engines itself.
 
 Precedence, highest first: `--no-quiet`; `--quiet` or `--heartbeat <min>` (which implies quiet); then the config's `quiet` and `heartbeatMinutes`. Both keys affect display only. They're left out of the run's configuration hash, so toggling them between a run and its `--resume` isn't a configuration change.
 
@@ -150,7 +161,7 @@ aloop metrics --json
 
 Metrics include per-phase and per-run totals, stall rates, rounds to approval, reviewer catch rate, and findings cleared during repair rounds. Aggregates are computed on demand from saved manifests, so there's no rollup file to repair. See [Cost and quality metrics](metrics.md) for the output shape and usage rules.
 
-`aloop status` and `aloop inspect` also show the latest recorded network incident, including its phase, diagnostic, and recovery time when available. JSON output includes a `network` field when an incident was recorded.
+`aloop status` and `aloop inspect` also show the latest recorded network incident, including its phase, diagnostic, and recovery time when available. JSON output includes a `network` field when an incident was recorded. They also show the latest engine usage limit on a `usage` line, and JSON output includes it as `usageLimit` with `phase`, `source`, `at`, `resetsAt`, and `detail`.
 
 ## Resuming
 

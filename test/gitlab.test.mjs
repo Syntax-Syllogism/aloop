@@ -1,6 +1,7 @@
+import { stubCommand } from './stub-command.mjs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { gitlabBackend, glabTransport, parseGitLabRemoteUrl } from '../src/index.mjs';
@@ -254,32 +255,34 @@ test('GitLab publish resolves the bundled backend through a fake glab CLI', asyn
   const statePath = join(runDir, 'mr.json');
   const logPath = join(runDir, 'glab.log');
   await writeFile(bodyPath, 'Title: Ship it\n\nThe GitLab body.\n');
-  await writeFile(
-    join(binDir, 'glab'),
-    `#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_GLAB_LOG"
-if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
-if [ "$1" = mr ] && [ "$2" = view ]; then
-  if [ -f "$FAKE_GLAB_STATE" ]; then cat "$FAKE_GLAB_STATE"; exit 0; fi
-  printf '%s\\n' 'no merge requests found' >&2
-  exit 1
-fi
-if [ "$1" = mr ] && [ "$2" = create ]; then
-  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":true,"state":"opened"}' > "$FAKE_GLAB_STATE"
-  exit 0
-fi
-if [ "$1" = mr ] && [ "$2" = update ]; then
-  printf '%s\\n' '{"iid":17,"web_url":"https://gitlab.com/group/project/-/merge_requests/17","target_branch":"master","sha":"'"$FAKE_GLAB_SHA"'","draft":false,"state":"opened"}' > "$FAKE_GLAB_STATE"
-  exit 0
-fi
-exit 1
+  await stubCommand(
+    binDir,
+    'glab',
+    `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const [group, action] = args;
+const state = process.env.FAKE_GLAB_STATE;
+appendFileSync(process.env.FAKE_GLAB_LOG, args.join(' ') + '\\n');
+if (group === 'auth' && action === 'status') process.exit(0);
+if (group === 'mr' && action === 'view') {
+  if (existsSync(state)) {
+    process.stdout.write(readFileSync(state));
+    process.exit(0);
+  }
+  console.error('no merge requests found');
+  process.exit(1);
+}
+if (group === 'mr' && ['create', 'update'].includes(action)) {
+  writeFileSync(state, JSON.stringify({ iid: 17, web_url: 'https://gitlab.com/group/project/-/merge_requests/17', target_branch: 'master', sha: process.env.FAKE_GLAB_SHA, draft: action === 'create', state: 'opened' }) + '\\n');
+  process.exit(0);
+}
+process.exit(1);
 `,
-    { mode: 0o755 },
   );
 
   const environment = {
     ...process.env,
-    PATH: `${binDir}:${process.env.PATH}`,
+    PATH: `${binDir}${delimiter}${process.env.PATH}`,
     FAKE_GLAB_LOG: logPath,
     FAKE_GLAB_STATE: statePath,
     FAKE_GLAB_SHA: sha,

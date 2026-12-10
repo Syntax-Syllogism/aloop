@@ -143,9 +143,7 @@ async function checkCommand(command, args, cwd) {
   }
 }
 
-function describeWindowsEngine(command) {
-  const resolved = resolveWindowsExecutable(command);
-  if (!resolved) return 'Windows executable could not be resolved';
+function describeWindowsEngine(resolved) {
   const extension = windowsPath.extname(resolved).toLowerCase();
   const kind = extension === '.cmd' || extension === '.bat' ? 'cmd shim' : extension === '.ps1' ? 'ps1 shim' : 'exe';
   return `${kind}: ${resolved}${kind === 'exe' ? '' : ' (prompts use stdin)'}`;
@@ -185,8 +183,14 @@ export async function doctor(options = {}) {
           addDirs: [],
           agent,
         }).command;
-        const check = await checkCommand(process.platform === 'win32' ? 'where' : 'which', [command], repoRoot);
-        if (process.platform === 'win32') check.detail = `${check.detail}; ${describeWindowsEngine(command)}`;
+        const resolved = process.platform === 'win32' ? resolveWindowsExecutable(command) : null;
+        const check =
+          process.platform === 'win32'
+            ? {
+                ok: Boolean(resolved),
+                detail: resolved ? describeWindowsEngine(resolved) : 'Windows executable could not be resolved',
+              }
+            : await checkCommand('which', [command], repoRoot);
         checks.push({ name: `engine ${name}`, ...check });
       } catch (error) {
         checks.push({ name: `engine ${name}`, ok: false, detail: error.message });

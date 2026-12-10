@@ -180,14 +180,55 @@ export function resolveShell(options = {}) {
     : { bin: 'powershell.exe', flag: '-Command' };
 }
 
+/**
+ * Resolve a normalized command for direct execution or through its selected shell.
+ * @param {import('./types.js').NormalizedCommand} normalized
+ */
+export function commandInvocation(normalized, configuredShell = null) {
+  if (normalized.kind === 'argv') {
+    return { command: normalized.argv[0], args: normalized.argv.slice(1) };
+  }
+  const shell = resolveShell({ configuredShell, shellHint: normalized.shellHint ?? null });
+  const flag = Array.isArray(shell.flag) ? shell.flag : [shell.flag];
+  return { command: shell.bin, args: [...flag, normalized.shellString] };
+}
+
+/**
+ * Quote one argument the way Node/libuv does for CreateProcess (MSVCRT rules),
+ * so a verbatim command line parses exactly as Node's default quoting would.
+ */
+export function quoteWindowsArgument(argument) {
+  if (argument === '') return '""';
+  if (!/[ \t"]/.test(argument)) return argument;
+  if (!/["\\]/.test(argument)) return `"${argument}"`;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const character of argument) {
+    if (character === '\\') {
+      backslashes += 1;
+    } else if (character === '"') {
+      quoted += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      quoted += '\\'.repeat(backslashes) + character;
+      backslashes = 0;
+    }
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
+}
+
 export function windowsSpawnSpec(command, args, env, resolveExecutable = resolveWindowsExecutable) {
   const resolved = resolveExecutable(command, env) ?? command;
   const extension = windowsPath.extname(resolved).toLowerCase();
   if (extension === '.cmd' || extension === '.bat') {
     assertWindowsShimInvocationIsSafe(resolved, args);
+    // `cmd /s /c` strips the first and last quote of its command line, so a
+    // quoted shim path containing a space would be split at that space. Wrap
+    // the whole quoted command in one more pair and pass it verbatim.
     return {
       command: environmentValue(env, 'ComSpec') ?? 'cmd.exe',
-      args: ['/d', '/s', '/c', resolved, ...args],
+      args: ['/d', '/s', '/c', `"${[resolved, ...args].map(quoteWindowsArgument).join(' ')}"`],
+      verbatim: true,
     };
   }
   if (extension === '.ps1') {
@@ -259,7 +300,7 @@ export async function runCommand(command, args = [], options = {}) {
       cwd,
       env,
       detached: platform !== 'win32',
-      ...(platform === 'win32' ? { windowsVerbatimArguments: false } : {}),
+      ...(platform === 'win32' ? { windowsVerbatimArguments: spawnSpec.verbatim === true } : {}),
     });
     try {
       recordProcess(child.pid);
@@ -337,7 +378,8 @@ export async function runCommand(command, args = [], options = {}) {
     });
 
     child.stdin.on('error', (error) => {
-      if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return;
+      // Windows pipes can report EOF when the child closes stdin early.
+      if (error.code === 'EPIPE' || error.code === 'EOF' || error.code === 'ERR_STREAM_DESTROYED') return;
       reject(decorate(error));
     });
     if (input !== undefined) child.stdin.end(input);

@@ -1,6 +1,7 @@
-import { chmod, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { stubCommand } from './stub-command.mjs';
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
@@ -121,11 +122,10 @@ test('a failed claude phase records why it failed and status and inspect show it
 
   const binDir = join(parent, 'bin');
   await mkdir(binDir);
-  const fake = join(binDir, 'claude');
-  await writeFile(
-    fake,
-    `#!/usr/bin/env node
-const args = process.argv.slice(2);
+  await stubCommand(
+    binDir,
+    'claude',
+    `const args = process.argv.slice(2);
 if (args[0] === '--version') process.exit(0);
 process.stdin.resume();
 process.stdin.on('end', () => {
@@ -135,11 +135,10 @@ process.stdin.on('end', () => {
 });
 `,
   );
-  await chmod(fake, 0o755);
 
   const originalPath = process.env.PATH;
   const originalLog = console.log;
-  process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
   console.log = () => {};
   try {
     await assert.rejects(runLoop({ args: { taskFile, cwd: root, name: 'ss-demo', yes: true, quiet: true } }));

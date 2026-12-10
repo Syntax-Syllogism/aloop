@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
 /** @type {AsyncLocalStorage<NodeJS.WriteStream>} */
@@ -147,7 +148,7 @@ export function report(summary, formatFindings) {
   log(`\nWorktree: ${summary.worktree}`);
   log(`Logs:     ${summary.runDir}`);
   const resumeArgs = [`--name ${summary.task}`];
-  if (summary.taskFile && summary.taskFile !== `${summary.runDir}/task.md`) {
+  if (summary.taskFile && summary.taskFile !== join(summary.runDir, 'task.md')) {
     resumeArgs.push(`--task-file ${summary.taskFile}`);
   }
   log(`Resume:   aloop ${resumeArgs.join(' ')} --resume`);

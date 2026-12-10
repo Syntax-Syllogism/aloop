@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-10
+
+### Fixed
+
+- Report an engine usage limit, with its reset time, instead of a network loss. Codex and Claude usage-limit messages now print a notice, set the stall reason, appear in `aloop status` and `aloop inspect`, and emit a `usage-limit` watch event
+- Stop reporting a network loss when an agent reads or prints text that quotes a network error, such as a test fixture. Codex diagnostics must start a line, and Claude tool results are no longer scanned
+
 ## [0.14.2] - 2026-12-09
 
 ### Added

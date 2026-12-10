@@ -1,8 +1,9 @@
+import { stubCommand } from './stub-command.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { computeAggregateMetrics, computeRunMetrics } from '../src/metrics.mjs';
@@ -50,38 +51,36 @@ const matches = ${JSON.stringify(judge)} === 'partial'
 process.stdout.write(JSON.stringify({ matches }));
 `,
   );
-  await writeFile(
-    join(bin, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-case "$prompt" in
-  *"Machine-readable verdict"*)
-    verdict_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*write this JSON to \`\\([^\`]*\\)\`.*/\\1/p')
-    case "$prompt" in
-      *"round 1 of"*) printf '%s' '{"verdict":"CHANGES_REQUESTED","blocking":[{"file":"src/a.mjs","line":1,"issue":"missing authorization"}]}' > "$verdict_path" ;;
-      *) printf '%s' '${JSON.stringify({
-        verdict: 'CHANGES_REQUESTED',
-        blocking: laterBlockers ?? [
-          { file: 'src/a.mjs', line: 2, issue: 'authorization remains missing' },
-          ...(judge === 'partial' ? [{ file: 'src/b.mjs', line: 1, issue: 'new validation issue' }] : []),
-        ],
-      })}' > "$verdict_path" ;;
-    esac
-    ;;
-  *)
-    response_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*Write any rebuttal to \`\\([^\`]*\\)\`.*/\\1/p')
-    printf 'The finding is disputed.\\n' > "$response_path"
-    ;;
-esac
+  await stubCommand(
+    bin,
+    'claude',
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+if (prompt.includes('Machine-readable verdict')) {
+  const blocking = prompt.includes('round 1 of')
+    ? [{ file: 'src/a.mjs', line: 1, issue: 'missing authorization' }]
+    : ${JSON.stringify(
+      laterBlockers ?? [
+        { file: 'src/a.mjs', line: 2, issue: 'authorization remains missing' },
+        ...(judge === 'partial' ? [{ file: 'src/b.mjs', line: 1, issue: 'new validation issue' }] : []),
+      ],
+    )};
+  writeFileSync(prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1], JSON.stringify({ verdict: 'CHANGES_REQUESTED', blocking }));
+} else {
+  const response = prompt.slice(prompt.indexOf('Write any rebuttal to')).split(String.fromCharCode(96))[1];
+  writeFileSync(response, 'The finding is disputed.\\n');
+}
 `,
-    { mode: 0o755 },
   );
   await writeFile(
     join(root, 'loop.config.mjs'),
     `export default {
   worktrees: false,
-  gate: ['true'],
-  phases: ['gate', 'review', 'address'${nextPhase ? ", { name: 'finish', kind: 'gate', commands: ['true'] }" : ''}],
+  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
+  phases: ['gate', 'review', 'address'${nextPhase ? ", { name: 'finish', kind: 'gate', commands: [{ argv: ['node', '-e', 'process.exit(0)'] }] }" : ''}],
   maxRounds: ${maxRounds},
   judge: {
     kind: 'command',
@@ -108,7 +107,7 @@ async function withFixturePath(bin, operation, lines = []) {
   const previousPath = process.env.PATH;
   const previousLog = console.log;
   const previousExitCode = process.exitCode;
-  process.env.PATH = `${bin}:${previousPath}`;
+  process.env.PATH = `${bin}${delimiter}${previousPath}`;
   console.log = (message) => lines.push(String(message));
   try {
     return await operation();
@@ -370,12 +369,14 @@ test('rerunning review clears override findings and cached judge decisions when 
   assert.ok(overridden.data.judgements.review[2]);
   assert.equal(overridden.data.unresolvedFindings.length, 1);
 
-  await writeFile(
-    join(bin, 'claude'),
-    `#!/bin/sh
-prompt=$([ "$1" = --version ] || cat)
-verdict_path=$(printf '%s\\n' "$prompt" | sed -n 's/^.*write this JSON to \`\\([^\`]*\\)\`.*/\\1/p')
-if [ -n "$verdict_path" ]; then printf '%s' '{"verdict":"APPROVED","blocking":[]}' > "$verdict_path"; fi
+  await stubCommand(
+    bin,
+    'claude',
+    `import { readFileSync, writeFileSync } from 'node:fs';
+if (process.argv[2] === '--version') process.exit(0);
+const prompt = readFileSync(0, 'utf8');
+const path = prompt.slice(prompt.indexOf('write this JSON to')).split(String.fromCharCode(96))[1];
+if (path) writeFileSync(path, JSON.stringify({ verdict: 'APPROVED', blocking: [] }));
 `,
   );
   const resumed = await run({ resume: true, from: 'review' });

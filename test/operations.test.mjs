@@ -60,7 +60,7 @@ async function fixture() {
   await git(root, 'commit', '-m', 'chore: init');
   await writeFile(
     join(root, 'loop.config.mjs'),
-    "export default { worktrees: false, phases: ['gate'], gate: ['true'] };\n",
+    "export default { worktrees: false, phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }] };\n",
   );
   return root;
 }
@@ -385,7 +385,7 @@ test('cancel leaves a live hermetic run intact when config or runtime validation
       t.after(() => rm(root, { recursive: true, force: true }));
       const state = await RunState.open(join(root, '.loop', 'runs'), name, { name }, { lock: false });
       await state.record({ status: 'running' });
-      const loopConfig = { phases: ['gate'], gate: ['true'], ...config };
+      const loopConfig = { phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], ...config };
       await writeFile(join(root, 'loop.config.mjs'), `export default ${JSON.stringify(loopConfig)};`);
       const startProcess = () => {
         const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -845,7 +845,7 @@ test('operational commands honor a custom runsDir and surface a broken config im
   // A config that resolves cleanly but points runs at a non-default directory.
   await writeFile(
     join(root, 'loop.config.mjs'),
-    "export default { worktrees: false, phases: ['gate'], gate: ['true'], runsDir: '.loop/custom-runs' };\n",
+    "export default { worktrees: false, phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], runsDir: '.loop/custom-runs' };\n",
   );
   await completedRun(root, 'demo', { branch: 'feat/demo' });
   // completedRun writes under the default .loop/runs; move it to the configured dir.
@@ -872,7 +872,7 @@ test('doctor keeps configuration errors separate from unavailable tooling', asyn
     `export default {
   phases: [{ name: 'check', kind: 'agent', prompt: 'docs' }],
   engines: { default: { name: 'missing-engine' } },
-  adapters: { 'missing-engine': { command: () => ({ command: 'missing-engine', args: [] }) } },
+  adapters: { 'missing-engine': { command: () => ({ command: ${JSON.stringify(join(root, 'missing-engine'))}, args: [] }) } },
 };\n`,
   );
 
@@ -1327,27 +1327,39 @@ test('watch reports appeared and removed runs independently across repositories'
 
 test('watch --once exits after the first appeared event', async () => {
   const root = await fixture();
+  await completedRun(root, 'existing');
   const output = [];
-  const createRun = async () => {
-    const state = await RunState.open(join(root, '.loop/runs'), 'new-run', { name: 'new-run' });
-    await state.record({ status: 'running' });
-    await state.release();
-  };
-  const creation = new Promise((resolve) => setTimeout(() => createRun().then(resolve), 300));
-  const result = await watchCommand(parseLoopArgs(['watch', '--once', '--interval', '1']), {
-    cwd: root,
-    output: {
-      write: (line, callback) => {
-        output.push(line);
-        callback?.();
-      },
-      error: (line) => output.push(line),
-    },
+  let snapshotWritten;
+  const initialSnapshot = new Promise((resolve) => {
+    snapshotWritten = resolve;
   });
-  await creation;
-  assert.equal(result, 0);
-  assert.equal(JSON.parse(output[0]).type, 'appeared');
-  assert.equal(output.length, 1);
+  const watching = watchCommand(
+    parseLoopArgs(['watch', '--initial', '--once', '--interval', '1', '--timeout', '30s']),
+    {
+      cwd: root,
+      output: {
+        write: (line, callback) => {
+          output.push(line);
+          if (JSON.parse(line).type === 'snapshot') snapshotWritten(undefined);
+          callback?.();
+        },
+        error: (line) => output.push(line),
+      },
+    },
+  );
+  // The initial snapshot shows that the watcher has taken its baseline.
+  await Promise.race([
+    initialSnapshot,
+    watching.then((code) => assert.fail(`Watch exited before its snapshot (${code})`)),
+  ]);
+  const state = await RunState.open(join(root, '.loop/runs'), 'new-run', { name: 'new-run' });
+  await state.record({ status: 'running' });
+  await state.release();
+  assert.equal(await watching, 0);
+  assert.deepEqual(
+    output.map((line) => JSON.parse(line).type),
+    ['snapshot', 'appeared'],
+  );
 });
 
 test('clean preserves reused manual and legacy worktrees even with --force', async (t) => {
@@ -1467,7 +1479,7 @@ esac
     await writeFile(
       join(root, 'loop.config.mjs'),
       `export default {
-    phases: ['gate'], gate: ['true'], hermetic: { runtime: ${JSON.stringify(runtime)} },
+    phases: ['gate'], gate: [{ argv: ['node', '-e', 'process.exit(0)'] }], hermetic: { runtime: ${JSON.stringify(runtime)} },
   };`,
     );
     const { hermeticInvocation, runPhaseCommand } = await import('../src/hermetic.mjs');

@@ -11,7 +11,7 @@ export async function run(h) {
   const killed = await fixture.run(name, [], { interruptAt: marker });
   const before = await fixture.state(name);
   const interruptedHead = await fixture.git(before.worktree, 'rev-parse', 'HEAD');
-  h.check('CLI killed during implementation', killed.signal === 'SIGKILL' && !before.completed.includes('implement'));
+  h.check('CLI killed during implementation', killed.killedByHarness && !before.completed.includes('implement'));
   h.check(
     'Implementation commit survives interruption',
     (await fixture.git(before.worktree, 'log', '-1', '--format=%s')) === implementation.commit,

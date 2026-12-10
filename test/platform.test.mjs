@@ -4,8 +4,17 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveShell, resolveWindowsExecutable, runCommand, WindowsCmdShimArgumentError } from '../src/command.mjs';
+import {
+  quoteWindowsArgument,
+  resolveShell,
+  resolveWindowsExecutable,
+  runCommand,
+  WindowsCmdShimArgumentError,
+} from '../src/command.mjs';
 import { openTerminalInput } from '../src/reporter.mjs';
+import { samePath } from '../src/worktree.mjs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 
 function fakeChild(pid = 1234) {
   const child = /** @type {any} */ (new EventEmitter());
@@ -110,10 +119,11 @@ test('runCommand wraps Windows command shims and leaves POSIX commands unchanged
     },
   });
 
-  assert.deepEqual(calls[0].args, ['/d', '/s', '/c', 'C:\\Tools\\claude.cmd', '--version']);
+  assert.deepEqual(calls[0].args, ['/d', '/s', '/c', '"C:\\Tools\\claude.cmd --version"']);
   assert.equal(calls[0].command, 'C:\\Windows\\System32\\cmd.exe');
   assert.equal(calls[0].options.detached, false);
-  assert.equal(calls[0].options.windowsVerbatimArguments, false);
+  assert.equal(calls[0].options.windowsVerbatimArguments, true);
+  assert.equal(calls[1].options.windowsVerbatimArguments, false);
   assert.equal(calls[1].command, 'C:\\Tools\\node.exe');
   assert.deepEqual(calls[1].args, ['--version']);
   assert.match(calls[2].command, /powershell\.exe$/i);
@@ -434,3 +444,48 @@ test('Windows terminal input prefers a TTY and otherwise opens CONIN$', async ()
   tty.destroy();
   consoleInput.destroy();
 });
+
+test('samePath treats a linked or aliased directory as the same checkout', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'aloop-same-path-'));
+  t.after(() => rm(parent, { recursive: true, force: true, maxRetries: 3 }));
+  const real = join(parent, 'long directory name');
+  const alias = join(parent, 'alias');
+  await mkdir(real);
+  // A junction needs no elevation on Windows and, like an 8.3 short name,
+  // spells the same directory differently.
+  await symlink(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
+
+  assert.equal(await samePath(alias, real), true);
+  assert.equal(await samePath(join(real, '.'), real), true);
+  assert.equal(await samePath(parent, real), false);
+  assert.equal(await samePath(join(parent, 'missing'), join(parent, 'missing')), true);
+  assert.equal(await samePath(join(parent, 'missing'), real), false);
+});
+
+test('quoteWindowsArgument matches Node and libuv command-line quoting', () => {
+  assert.equal(quoteWindowsArgument(''), '""');
+  assert.equal(quoteWindowsArgument('--version'), '--version');
+  assert.equal(quoteWindowsArgument('C:\\Tools\\claude.cmd'), 'C:\\Tools\\claude.cmd');
+  assert.equal(quoteWindowsArgument('C:\\Program Files\\claude.cmd'), '"C:\\Program Files\\claude.cmd"');
+  assert.equal(quoteWindowsArgument('model="gpt"'), '"model=\\"gpt\\""');
+  assert.equal(quoteWindowsArgument('C:\\dir with space\\'), '"C:\\dir with space\\\\"');
+  assert.equal(quoteWindowsArgument('a\\"b'), '"a\\\\\\"b"');
+});
+
+test(
+  'a cmd shim whose path contains a space runs with its arguments intact',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const parent = await mkdtemp(join(tmpdir(), 'aloop-spaced-shim-'));
+    t.after(() => rm(parent, { recursive: true, force: true, maxRetries: 3 }));
+    const dir = join(parent, 'dir with space');
+    await mkdir(dir);
+    await writeFile(join(dir, 'echo-args.js'), 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+    const shim = join(dir, 'echo-args.cmd');
+    await writeFile(shim, `@"${process.execPath}" "%~dp0echo-args.js" %*\r\n`);
+
+    const args = ['--version', 'two words', 'model="gpt"', ''];
+    const { stdout } = await runCommand(shim, args);
+    assert.deepEqual(JSON.parse(stdout), args);
+  },
+);

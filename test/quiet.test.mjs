@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { parseLoopArgs, usage } from '../bin/loop.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { hashConfig } from '../src/manifest.mjs';
-import { createNetworkMonitor, detectNetworkSignal } from '../src/network.mjs';
+import { createNetworkMonitor, detectNetworkSignal, detectUsageLimit } from '../src/network.mjs';
 import { banner, log, resetRenderer, setRenderer, writeOutput } from '../src/reporter.mjs';
 import { createQuietRenderer, formatDuration, resolveQuiet } from '../src/quiet.mjs';
 
@@ -103,6 +103,97 @@ test('network detector recognizes engine and command diagnostics', () => {
     assert.deepEqual(detectNetworkSignal(line), { kind: 'lost', detail: line });
   }
   assert.equal(detectNetworkSignal('patched the tests', 'codex'), null);
+});
+
+test('network detector ignores diagnostics quoted in codex tool output', () => {
+  // Lines codex printed while reading, diffing, and grepping a test fixture.
+  for (const line of [
+    String.raw`const script = ${"`${phase === 'implement' ? 'console.error(\"ERROR: Reconnecting... 2/5\");' : ''}"}`,
+    String.raw`221-    const script = ${"`${phase === 'implement' ? 'console.error(\"ERROR: Reconnecting... 2/5\");' : ''}"}`,
+    "+    const detail = 'ERROR: Reconnecting... waiting for network';",
+    "test/quiet.test.mjs:73:    'stream disconnected before completion',",
+    "assert.equal(detectNetworkSignal('ERROR: Reconnecting... 2/5', 'codex').kind, 'retrying');",
+  ])
+    assert.equal(detectNetworkSignal(line, 'codex'), null, line);
+});
+
+test('usage limits are recognized with their reset time', () => {
+  const codex =
+    'ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:25 PM.';
+  assert.deepEqual(detectUsageLimit(codex, 'codex'), { detail: codex, resetsAt: '6:25 PM' });
+  assert.equal(detectUsageLimit("ERROR: You've hit your usage limit.", 'codex').resetsAt, null);
+  assert.equal(detectUsageLimit(codex, 'claude'), null);
+  assert.equal(detectUsageLimit(codex, null), null);
+  assert.equal(detectUsageLimit(`  console.error("${codex}")`, 'codex'), null);
+  assert.equal(detectUsageLimit('5-hour limit reached ∙ resets 3pm', 'claude').resetsAt, '3pm');
+  assert.equal(
+    detectUsageLimit("You've hit your limit · resets 3pm (Europe/London)", 'claude').resetsAt,
+    '3pm (Europe/London)',
+  );
+  const epoch = Date.UTC(2026, 11, 10, 18, 25) / 1000;
+  const reset = new Date(epoch * 1000);
+  const clock = `${String(reset.getHours()).padStart(2, '0')}:${String(reset.getMinutes()).padStart(2, '0')}`;
+  assert.equal(detectUsageLimit(`Claude AI usage limit reached|${epoch}`, 'claude').resetsAt, clock);
+  assert.equal(detectUsageLimit('patched the usage limit tests', 'claude'), null);
+});
+
+test('usage limits take precedence over network signals in the stall reason', async () => {
+  const clock = fakeClock();
+  const logs = [];
+  const saved = [];
+  const monitor = createNetworkMonitor({
+    name: 'demo',
+    now: clock.now,
+    log: (line) => logs.push(line),
+    persist() {},
+    persistUsageLimit: async (snapshot) => {
+      saved.push(snapshot);
+    },
+    resumePhase: (phase) => (phase === 'address' ? 'review' : phase),
+  });
+  const command = monitor.observe('address', 'codex', 'start', 'codex');
+  command.write('ERROR: Reconnecting... 2/5\n', 'stderr');
+  const limit =
+    'ERROR: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:25 PM.';
+  command.write(
+    `${limit}
+${limit}
+`,
+    'stderr',
+  );
+  await command.end();
+  assert.equal(logs.filter((line) => /usage: codex hit its usage limit\. It resets at 6:25 PM/.test(line)).length, 1);
+  assert.equal(saved.length, 1);
+  assert.deepEqual(
+    { phase: saved[0].phase, source: saved[0].source, resetsAt: saved[0].resetsAt },
+    { phase: 'address', source: 'codex', resetsAt: '6:25 PM' },
+  );
+  const reason = monitor.failure('address', 'start');
+  assert.match(reason, /^address failed: codex usage limit reached \(ERROR: You/);
+  assert.match(reason, /Wait for the reset at 6:25 PM, then resume with: aloop --resume --name demo --from review$/);
+  assert.doesNotMatch(reason, /network/);
+  assert.equal(monitor.failure('address', 'next invocation'), null);
+  monitor.observe('address', 'codex', 'retry', 'codex');
+  assert.equal(monitor.failure('address', 'retry'), null);
+});
+
+test('claude tool results never count as network or usage diagnostics', async () => {
+  const logs = [];
+  const monitor = createNetworkMonitor({ name: 'demo', log: (line) => logs.push(line), persist() {} });
+  const command = monitor.observe('implement', 'claude', 'start', 'claude');
+  const toolResult = {
+    type: 'user',
+    message: { content: [{ type: 'tool_result', content: 'ECONNRESET\nClaude AI usage limit reached|1765400000' }] },
+    tool_use_result: { stdout: 'API Error: Connection error' },
+  };
+  command.write(
+    `${JSON.stringify(toolResult)}
+`,
+    'stdout',
+  );
+  await command.end();
+  assert.deepEqual(logs, []);
+  assert.equal(monitor.failure('implement', 'start'), null);
 });
 
 test('quiet network notices deduplicate, take over the heartbeat, then re-arm after recovery', async () => {

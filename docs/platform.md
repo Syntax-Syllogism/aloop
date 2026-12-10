@@ -79,8 +79,8 @@ some-task-source fetch 123 | aloop --task-file - --name my-spec --yes
 
 `test/platform.test.mjs` covers the platform seams, and `test/loop.test.mjs` covers the structured and per-platform command model. `.github/workflows/ci.yml` runs four jobs:
 
-- `ci` runs on Ubuntu and Windows. Ubuntu runs the full suite. Windows runs `test/platform.test.mjs` and `test/operations.test.mjs` through the runner's Bash shell, with Git Bash's `sh` on `PATH`, so the platform suite includes a real `.cmd` launch through `ComSpec`.
-- `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the platform suite and a named subset of the command-model tests in `test/loop.test.mjs`.
+- `ci` runs on Ubuntu and Windows. Ubuntu runs the full suite, then the scripted CLI scenarios (`node test/e2e/run.mjs --scenario all`). Windows runs `test/platform.test.mjs` and `test/operations.test.mjs` through the runner's Bash shell, with Git Bash's `sh` on `PATH`, so the platform suite includes a real `.cmd` launch through `ComSpec`.
+- `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the platform suite, a named subset of the command-model tests in `test/loop.test.mjs`, and the scripted CLI scenarios (`--scenario all`) with no POSIX shell on `PATH`. The scenario harness builds its `git.exe` and `gh.exe` stubs as executables on this path; see [Windows stubs](self-evidence.md#windows-stubs). When a scenario step fails, CI uploads its `--out` evidence directory along with the retained fixtures' CLI output and run state.
 - `public-tree` runs `.github/scripts/check-public-tree.mjs` against the public release tree.
 - `hermetic-linux` builds a small Alpine image with Git, sets `ALOOP_HERMETIC_RUNTIME=docker` and `ALOOP_HERMETIC_IMAGE`, and runs the "real hermetic runtime" test in `test/loop.test.mjs`.
 

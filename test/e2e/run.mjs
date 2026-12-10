@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { writeJson } from './fake-agent.mjs';
 import { makeFixture, repoRoot } from './harness.mjs';
+import { buildStubBinaries, cleanupOptions } from './sea.mjs';
 import * as happyPath from './scenarios/happy-path.e2e.mjs';
 import * as repairLoop from './scenarios/repair-loop.e2e.mjs';
 import * as gateFix from './scenarios/gate-fix.e2e.mjs';
@@ -35,7 +36,7 @@ async function newOutput(out, name) {
   }
 }
 
-async function runScenario(scenario, { commit, dirty, out }) {
+async function runScenario(scenario, { commit, dirty, out, stubBinaries, setupError }) {
   const startedAt = new Date().toISOString();
   const checks = [];
   const check = (name, passed, detail) =>
@@ -43,26 +44,26 @@ async function runScenario(scenario, { commit, dirty, out }) {
   let root;
   let outcome = 'passed';
   let fixtureReady = false;
-  if (process.platform === 'win32') {
-    outcome = 'blocked';
-    checks.push({ name: 'Supported platform', outcome, detail: 'These scenarios require a POSIX host.' });
-  } else {
-    try {
-      root = await mkdtemp(join(tmpdir(), 'aloop-e2e-'));
-      await scenario.run({
-        root,
-        check,
-        async fixture(options) {
-          const fixture = await makeFixture(root, options);
-          fixtureReady = true;
-          return fixture;
-        },
-      });
-      if (checks.some((entry) => entry.outcome === 'failed')) outcome = 'failed';
-    } catch (error) {
-      outcome = fixtureReady ? 'failed' : 'blocked';
-      checks.push({ name: fixtureReady ? 'Execute scenario' : 'Set up fixture', outcome, detail: error.message });
+  try {
+    if (setupError) throw setupError;
+    root = await mkdtemp(join(tmpdir(), 'aloop-e2e-'));
+    await scenario.run({
+      root,
+      check,
+      async fixture(options) {
+        const fixture = await makeFixture(root, options, stubBinaries);
+        fixtureReady = true;
+        return fixture;
+      },
+    });
+    if (checks.some((entry) => entry.outcome === 'failed')) outcome = 'failed';
+    if (outcome === 'passed') {
+      await rm(root, cleanupOptions);
+      root = undefined;
     }
+  } catch (error) {
+    outcome = fixtureReady ? 'failed' : 'blocked';
+    checks.push({ name: fixtureReady ? 'Execute scenario' : 'Set up fixture', outcome, detail: error.message });
   }
 
   const dir = await newOutput(out, `${startedAt.slice(0, 10)}-e2e-${scenario.name}-${commit.slice(0, 7)}`);
@@ -81,7 +82,6 @@ async function runScenario(scenario, { commit, dirty, out }) {
     Object.assign(summary, { artifacts: ['fixture.json'] });
   }
   await writeJson(join(dir, 'summary.json'), summary);
-  if (root && outcome === 'passed') await rm(root, { force: true, recursive: true });
   console.log(`${scenario.name}: ${outcome} (${dir})`);
   for (const entry of checks.filter(({ outcome: result }) => result !== 'passed')) {
     console.error(`  ${entry.name}${entry.detail ? `: ${entry.detail}` : ''}`);
@@ -105,7 +105,9 @@ async function main() {
   const out = resolve(values.out ?? process.env.ALOOP_EVIDENCE_OUT ?? join(repoRoot, 'docs/evidence'));
   const outInRepo = relative(repoRoot, out);
   const exclusions = ['docs/evidence'];
-  if (outInRepo && !isAbsolute(outInRepo) && !outInRepo.startsWith('../')) exclusions.push(outInRepo);
+  if (outInRepo && !isAbsolute(outInRepo) && outInRepo !== '..' && !outInRepo.startsWith(`..${sep}`)) {
+    exclusions.push(outInRepo.split(sep).join('/'));
+  }
   const commit = process.env.ALOOP_APPROVED_SHA ?? (await git('rev-parse', 'HEAD'));
   const dirty = Boolean(
     await git(
@@ -117,8 +119,19 @@ async function main() {
       ...exclusions.map((path) => `:(exclude,literal)${path}`),
     ),
   );
+  let stubBinaries;
+  let setupError;
+  try {
+    await import('../block-real-engines.mjs');
+    if (process.platform === 'win32') {
+      stubBinaries = await buildStubBinaries();
+    }
+  } catch (error) {
+    setupError = new Error(`Set up test CLI stubs: ${error.message}`);
+  }
   for (const scenario of selected) {
-    if ((await runScenario(scenario, { commit, dirty, out })) !== 'passed') process.exitCode = 1;
+    if ((await runScenario(scenario, { commit, dirty, out, stubBinaries, setupError })) !== 'passed')
+      process.exitCode = 1;
   }
 }
 

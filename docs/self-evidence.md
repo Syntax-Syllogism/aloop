@@ -5,11 +5,14 @@ description: Exercise the real aloop CLI against local Git fixtures with a scrip
 
 # Scripted CLI evidence
 
-Run all scenarios from a source checkout on a POSIX host with Node.js and Git.
+Install the project's dev dependencies and run all scenarios from a source
+checkout with Node.js and Git. On native Windows the harness builds and caches
+executable stubs without using a POSIX shell.
 The harness uses a local bare remote and a stub `gh`. It needs no model
 credentials, network access, or container runtime. The scenarios run on
-demand. aloop's own [evidence phase](evidence.md) also runs them as advisory
-scenarios.
+demand and in CI on Ubuntu and native Windows (see
+[Platform support](platform.md#verification)). aloop's own
+[evidence phase](evidence.md) also runs them as advisory scenarios.
 
 ```sh
 npm run e2e -- --scenario all
@@ -48,6 +51,26 @@ fails or is blocked, `fixture.json` points to the retained temporary fixture,
 which contains captured CLI output, saved run state, and the local remote.
 Successful fixtures are removed.
 
+## Windows stubs
+
+On POSIX, the fixture's `git` and `gh` are `sh` wrappers that run
+`test/e2e/stub-dispatch.cjs` under Node. Native Windows runs `.cmd` shims
+through `cmd.exe`, which mangles arguments such as `%` and `:(exclude,literal)`
+(see [Windows command execution](platform.md#windows-command-execution)), so
+on `win32` the harness uses real executables instead. `test/e2e/sea.mjs` builds
+`git.exe` and `gh.exe` from the same dispatcher as Node single-executable
+applications, injecting the blob with the `postject` devDependency. Each
+executable is about 80–100 MB.
+
+The build is cached under `aloop-e2e-sea` in the OS temp directory, keyed by
+Node version, architecture, and a hash of `stub-dispatch.cjs`, so a changed
+dispatcher rebuilds automatically. Concurrent runs can share a cache entry. The
+build runs a probe through `gh.exe` and checks its output before use. If the
+build fails, every selected scenario is reported as `blocked` with the build
+error, and the command exits nonzero. Each fixture links the stubs into its
+`bin/` directory, falling back to a copy. The POSIX and Windows paths therefore
+exercise the same dispatcher.
+
 ## Add a scenario
 
 Add a module under `test/e2e/scenarios/` that exports `name`, `description`,
@@ -56,7 +79,7 @@ it in `--scenario core`. `all` is `core` plus `evidence-phase`, so it also runs
 under `all`. Use `await h.fixture({ files, config, script, scripts })` to create
 the fixture and `h.check(name, passed, detail)` to record each assertion.
 `h.root` is a temporary directory for the scenario's marker files. The
-fixture's `run(name, args?)` returns `{ code, signal, stdout, stderr }`. Its
+fixture's `run(name, args?)` returns `{ code, signal, killedByHarness, stdout, stderr }`. Its
 other helpers are `state(name)`, `manifest(name)`, `status(name)`, `git(dir,
 ...args)`, `remoteHead(branch)`, `readGhLog()`, `cwd`, and `runDir(name)`. The
 `script` option overrides the default phase steps for every run. The `scripts`

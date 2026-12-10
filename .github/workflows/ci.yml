@@ -1,22 +1,28 @@
 # aloop CI Pipeline
 #
 # Runs deterministic checks on every pull request and push to master.
+# Documentation-only changes skip CI, and a new push to a pull request cancels
+# its superseded run. Windows coverage comes from the windows-native job, which
+# runs the full suite and the e2e scenarios without a POSIX shell.
 
 name: CI
 
 on:
   push:
     branches: ['master']
+    paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
     branches: ['master']
+    paths-ignore: ['**/*.md', 'docs/**']
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
     name: CI Checks
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -35,14 +41,24 @@ jobs:
         run: npm run typecheck
 
       - name: Test full suite
-        if: runner.os != 'Windows'
-        shell: bash
         run: npm test
 
-      - name: Test native Windows platform suite
-        if: runner.os == 'Windows'
-        shell: bash
-        run: node --test test/platform.test.mjs test/operations.test.mjs
+      - name: Run scripted CLI scenarios
+        id: e2e
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: node test/e2e/run.mjs --scenario all --out "${{ runner.temp }}/e2e"
+
+      - name: Upload failed CLI scenario evidence
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-linux
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/e2e
+            ${{ runner.temp }}/aloop-e2e-*/cli-*.json
+            ${{ runner.temp }}/aloop-e2e-*/repo/.loop/runs/**
 
   windows-native:
     name: Windows (native PowerShell, no sh)
@@ -74,6 +90,11 @@ jobs:
           $filtered = ($env:PATH -split ';') | Where-Object {
             $_ -and -not (Test-Path (Join-Path $_ 'sh.exe'))
           }
+          # Prefer the launcher so Git still finds its bundled upload-pack.
+          $gitLauncher = Join-Path $env:ProgramFiles 'Git\cmd'
+          if (Test-Path (Join-Path $gitLauncher 'git.exe')) {
+            $filtered = @($gitLauncher) + @($filtered | Where-Object { $_ -ne $gitLauncher })
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "PATH=$($filtered -join ';')"
 
       - name: Verify no POSIX shell is on PATH
@@ -86,11 +107,28 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Test native Windows platform suite
-        run: node --test test/platform.test.mjs
+      - name: Type check
+        run: npm run typecheck
 
-      - name: Test structured/per-platform gate and setup commands
-        run: node --test --test-name-pattern="normalizeCommandEntry|normalizeCommandList|gate commands accept argv entries|gate commands accept per-platform entries|setup commands accept argv entries|loadConfig fails fast on a posix-only gate command|loadConfig accepts argv and per-platform gate commands" test/loop.test.mjs
+      - name: Test full suite
+        run: npm test
+
+      - name: Run scripted CLI scenarios
+        id: e2e
+        env:
+          TEMP: ${{ runner.temp }}
+        run: node test/e2e/run.mjs --scenario all --out "$env:RUNNER_TEMP\e2e"
+
+      - name: Upload failed CLI scenario evidence
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: e2e-windows-native
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/e2e
+            ${{ runner.temp }}/aloop-e2e-*/cli-*.json
+            ${{ runner.temp }}/aloop-e2e-*/repo/.loop/runs/**
 
   public-tree:
     name: Public release tree
@@ -121,4 +159,4 @@ jobs:
           EOF
           docker run --rm --init "$ALOOP_HERMETIC_IMAGE" sh -c 'git --version && command -v wget'
       - name: Test real container boundary
-        run: node --test --test-name-pattern='real hermetic runtime' test/loop.test.mjs
+        run: node --import ./test/block-real-engines.mjs --test --test-name-pattern='real hermetic runtime' test/loop.test.mjs

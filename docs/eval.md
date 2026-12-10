@@ -49,7 +49,7 @@ Each task is one self-contained fixture:
 - `files`: the starting repo contents, written relative to the fixture root before the first commit.
 - `task`: the task text, written to the run's task file.
 - `gate`: the visible gate commands the loop enforces during the run. Same shape as `gate` in `loop.config.mjs`.
-- `heldOutCheck`: hidden checks run against the approved worktree _after_ the run finishes. They never appear in the gate or in any prompt, so they measure defects that got past both the gate and the review, not just gate coverage.
+- `heldOutCheck`: hidden checks run against the approved worktree _after_ the run finishes. Each entry takes the same forms as a `gate` command: a string, `{ argv: [...] }`, or a per-platform object. `argv` entries run without a shell, and string entries run through the host's shell. Use `argv` or per-platform entries when one corpus has to run on both POSIX and native Windows. They never appear in the gate or in any prompt, so they measure defects that got past both the gate and the review, not just gate coverage.
 - `phases`: optional phase list. Defaults to `['implement', 'gate', 'review']`.
 
 ### Config fields

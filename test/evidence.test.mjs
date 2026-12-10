@@ -419,7 +419,7 @@ test('commit mode publishes one scoped commit and resume reruns from the approve
   const resumed = await fixture.run({ resume: true, from: 'evidence' });
   assert.equal(resumed.stalled, null);
   const second = await fixture.final();
-  assert.equal(second.evidence.committed, true);
+  assert.equal(second.evidence.committed, true, JSON.stringify(second.evidence));
   assert.equal(second.inputSha, first.inputSha);
   assert.notEqual(second.outputSha, first.outputSha);
   assert.equal(await git.revParse('HEAD^'), first.inputSha);
@@ -488,7 +488,8 @@ test('an interrupted commit-mode attempt restores only its pending output and re
     }),
   );
   assert.equal((await fixture.run({ resume: true })).stalled, null);
-  assert.equal((await fixture.final()).evidence.outcome, 'passed');
+  const resumedEvidence = (await fixture.final()).evidence;
+  assert.equal(resumedEvidence.outcome, 'passed', JSON.stringify(resumedEvidence));
   assert.equal((await readFile(fixture.selectionAttempts, 'utf8')).trim().split('\n').length, 1);
 });
 

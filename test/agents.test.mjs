@@ -1,8 +1,9 @@
+import { stubCommand } from './stub-command.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { delimiter, join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.mjs';
 import { adapterFor, resolveEngine, resolvePhaseAgent } from '../src/adapters.mjs';
@@ -423,9 +424,9 @@ test('doctor renders agent warnings without failing, exposes JSON fields and inc
   const { root, put } = await fixture(t);
   const bin = join(root, 'bin');
   await mkdir(bin);
-  await writeFile(join(bin, 'gh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await stubCommand(bin, 'gh', '');
   const originalPath = process.env.PATH;
-  process.env.PATH = `${bin}:${originalPath}`;
+  process.env.PATH = `${bin}${delimiter}${originalPath}`;
   t.after(() => {
     process.env.PATH = originalPath;
   });

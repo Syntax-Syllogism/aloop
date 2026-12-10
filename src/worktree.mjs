@@ -1,4 +1,4 @@
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 async function directoryExists(path) {
@@ -7,6 +7,16 @@ async function directoryExists(path) {
   } catch {
     return false;
   }
+}
+
+async function canonicalPath(path) {
+  return realpath(path).catch(() => resolve(path));
+}
+
+/** Compare two paths after resolving symlinks and Windows 8.3 short names. */
+export async function samePath(a, b) {
+  if (resolve(a) === resolve(b)) return true;
+  return (await canonicalPath(a)) === (await canonicalPath(b));
 }
 
 export async function assertCleanCheckout(git, repoRoot) {
@@ -30,10 +40,10 @@ async function ensureRunBranch(git, repoRoot, branch, { resume = false, base = u
 
 export async function resumedWorktree(git, repoRoot, branch, savedPath, { dryRun = false } = {}) {
   if (!savedPath) return null;
-  if (resolve(savedPath) === resolve(repoRoot)) {
+  if (await samePath(savedPath, repoRoot)) {
     if (await directoryExists(savedPath)) {
       if (!dryRun) await ensureRunBranch(git, repoRoot, branch, { resume: true });
-      return savedPath;
+      return resolve(savedPath);
     }
   } else {
     const registeredPath = await git.worktreePath(branch);

@@ -1,3 +1,4 @@
+import { normalize } from 'node:path';
 import { runCommand } from './command.mjs';
 
 /**
@@ -33,7 +34,7 @@ export class GitFacade {
   }
 
   async toplevel() {
-    return this.output(['rev-parse', '--show-toplevel']);
+    return normalize(await this.output(['rev-parse', '--show-toplevel']));
   }
 
   async commonDir() {
@@ -169,7 +170,7 @@ export class GitFacade {
       const fields = block.split('\0');
       const path = fields.find((field) => field.startsWith('worktree '))?.slice('worktree '.length);
       const ref = fields.find((field) => field.startsWith('branch '))?.slice('branch '.length);
-      return path ? [{ path, ref }] : [];
+      return path ? [{ path: normalize(path), ref }] : [];
     });
   }
 
