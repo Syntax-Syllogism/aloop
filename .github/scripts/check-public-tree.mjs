@@ -24,6 +24,7 @@ const approvedRoots = new Set([
   'package.json',
   'presets',
   'prompts',
+  'scripts',
   'src',
   'test',
   'tsconfig.json',

@@ -15,6 +15,7 @@ import {
   redactSecrets,
   stderrTail,
   summarizeClaudeResult,
+  autoModeUncheckedOnly,
 } from '../src/failure.mjs';
 import { runLoop } from '../src/pipeline.mjs';
 
@@ -166,4 +167,87 @@ process.stdin.on('end', () => {
       `${command}: ${display.join('\n')}`,
     );
   }
+});
+
+test('summarizeClaudeResult flags results whose only errors are auto mode unchecked actions', () => {
+  const unchecked =
+    'Auto mode could not check some actions Claude tried, so they did not run: Bash. [auto_mode_unchecked]';
+  const completed = { type: 'result', subtype: 'success', is_error: true, terminal_reason: 'completed' };
+  assert.equal(autoModeUncheckedOnly(summarizeClaudeResult({ ...completed, errors: [unchecked] })), true);
+  assert.equal(autoModeUncheckedOnly(summarizeClaudeResult({ ...completed, errors: [unchecked, 'other'] })), false);
+  assert.equal(autoModeUncheckedOnly(summarizeClaudeResult({ ...completed, errors: [] })), false);
+  assert.equal(
+    autoModeUncheckedOnly(summarizeClaudeResult({ ...completed, terminal_reason: 'max_turns', errors: [unchecked] })),
+    false,
+  );
+  assert.equal(
+    autoModeUncheckedOnly(
+      summarizeClaudeResult({ ...completed, subtype: 'error_during_execution', errors: [unchecked] }),
+    ),
+    false,
+  );
+});
+
+test('a claude exit 1 caused only by auto mode unchecked actions continues with a warning', async () => {
+  const parent = await mkdtemp(join(tmpdir(), 'loop-unchecked-'));
+  const root = join(parent, 'repo');
+  await mkdir(root);
+  const git = (...args) => run('git', args, { cwd: root });
+  await git('init', '--initial-branch=master');
+  await git('config', 'user.email', 'loop@example.com');
+  await git('config', 'user.name', 'Loop Test');
+  await writeFile(join(root, 'README.md'), '# fixture\n');
+  await git('add', '.');
+  await git('commit', '-m', 'chore: init');
+  await writeFile(
+    join(root, 'loop.config.mjs'),
+    `export default { gate: ['git --version'], worktreeRoot: ${JSON.stringify(join(parent, 'trees'))}, phases: ['implement'] };\n`,
+  );
+  await writeFile(join(root, '.git', 'info', 'exclude'), '/.loop/runs/\n/loop.config.mjs\n');
+  const taskFile = join(parent, 'ss-unchecked.md');
+  await writeFile(taskFile, '# Demo\n');
+  const event = {
+    type: 'result',
+    subtype: 'success',
+    is_error: true,
+    terminal_reason: 'completed',
+    permission_denials: [{ tool_name: 'Bash', tool_use_id: 't1', tool_input: {} }],
+    errors: ['Auto mode could not check some actions Claude tried, so they did not run: Bash. [auto_mode_unchecked]'],
+  };
+  const binDir = join(parent, 'bin');
+  await mkdir(binDir);
+  await stubCommand(
+    binDir,
+    'claude',
+    `const args = process.argv.slice(2);
+if (args[0] === '--version') process.exit(0);
+process.stdin.resume();
+process.stdin.on('end', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync('change.txt', 'change\\n');
+  execFileSync('git', ['add', 'change.txt']);
+  execFileSync('git', ['commit', '-q', '-m', 'feat: change']);
+  console.log(${JSON.stringify(JSON.stringify(event))});
+  process.exit(1);
+});
+`,
+  );
+
+  const originalPath = process.env.PATH;
+  const originalLog = console.log;
+  process.env.PATH = `${binDir}${delimiter}${originalPath}`;
+  console.log = () => {};
+  try {
+    await runLoop({ args: { taskFile, cwd: root, name: 'ss-unchecked', yes: true, quiet: true } });
+  } finally {
+    process.env.PATH = originalPath;
+    console.log = originalLog;
+  }
+
+  const manifest = JSON.parse(await readFile(join(root, '.loop/runs/ss-unchecked/manifest.json'), 'utf8'));
+  const entry = manifest.phases.find((phase) => phase.phase === 'implement' || phase.name === 'implement');
+  assert.notEqual(entry.status, 'stalled');
+  assert.ok(!entry.failure);
+  assert.deepEqual(entry.warnings, [{ code: 'auto-mode-unchecked' }]);
 });

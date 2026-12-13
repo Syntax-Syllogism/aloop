@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, write
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -486,16 +487,18 @@ test(
       writeFileSync(join(process.env.RUN_DIR, 'active-command.json'), JSON.stringify({ pid: command.pid, processGroupId: command.pid }) + '\\n');
       process.exit(0);
     });
+    process.send('ready');
     setInterval(() => {}, 1000);
   `,
       ],
-      { env: { ...process.env, RUN_DIR: state.dir }, stdio: 'ignore' },
+      { env: { ...process.env, RUN_DIR: state.dir }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] },
     );
-    const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
-    await mkdir(join(state.dir, 'lock'), { recursive: true });
-    await writeFile(join(state.dir, `lock/owner-${owner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
-
     try {
+      await once(runner, 'message');
+      const owner = { pid: runner.pid, token: 'a11ce', runId: state.data.runId };
+      await mkdir(join(state.dir, 'lock'), { recursive: true });
+      await writeFile(join(state.dir, `lock/owner-${runner.pid}-${owner.token}`), `${JSON.stringify(owner)}\n`);
+
       const result = await cancelRun('handoff', { cwd: root });
       assert.equal(result.status, 'cancelled');
       const activeProcess = JSON.parse((await readFile(join(state.dir, 'active-command.json'))).toString());

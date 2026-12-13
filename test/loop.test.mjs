@@ -4204,17 +4204,33 @@ test('the approved description is pushed and published with verified PR metadata
   await git(root, 'remote', 'add', 'origin', 'git@github.com:example/project.git');
   const binDir = await mkdtemp(join(tmpdir(), 'loop-bin-'));
   const realGitPath = await realGit();
-  await stubCommand(
-    binDir,
-    'git',
-    `import { spawnSync } from 'node:child_process';
+  if (process.platform === 'win32') {
+    await stubCommand(
+      binDir,
+      'git',
+      `import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2);
 if (args[0] === 'push' && args[2] === 'origin') args[2] = process.env.FAKE_REMOTE;
 if (args[0] === 'ls-remote' && args[1] === 'origin') args[1] = process.env.FAKE_REMOTE;
 const result = spawnSync(process.env.FAKE_GIT_PATH, args, { stdio: 'inherit' });
 process.exit(result.status ?? 1);
 `,
-  );
+    );
+  } else {
+    await writeFile(
+      join(binDir, 'git'),
+      `#!/bin/sh
+if [ "$1" = "push" ] && [ "$3" = "origin" ]; then
+  a=$2; shift 3; set -- push "$a" "$FAKE_REMOTE" "$@"
+fi
+if [ "$1" = "ls-remote" ] && [ "$2" = "origin" ]; then
+  shift 2; set -- ls-remote "$FAKE_REMOTE" "$@"
+fi
+exec "$FAKE_GIT_PATH" "$@"
+`,
+      { mode: 0o755 },
+    );
+  }
   const prState = join(root, '.loop/runs/ss-demo-feature/gh-pr.json');
   const ghLog = join(root, '.loop/runs/ss-demo-feature/gh.log');
   await stubCommand(
@@ -4236,7 +4252,7 @@ if (group === 'pr' && action === 'view') {
   process.exit(1);
 }
 if (group === 'pr' && action === 'create') {
-  writeFileSync(state, JSON.stringify({ url: 'https://github.com/example/project/pull/42', number: 42, baseRefName: 'master', headRefOid: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), isDraft: true, state: 'OPEN' }) + '\\n');
+  writeFileSync(state, JSON.stringify({ url: 'https://github.com/example/project/pull/42', number: 42, baseRefName: 'master', headRefOid: execFileSync(process.env.FAKE_GIT_PATH, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), isDraft: true, state: 'OPEN' }) + '\\n');
   process.exit(0);
 }
 process.exit(1);
@@ -4252,16 +4268,16 @@ if (process.argv[2] === '--version') process.exit(0);
 const prompt = readFileSync(0, 'utf8');
 if (prompt.includes('documentation-as-built')) {
   writeFileSync('docs-as-built.md', '# as built\\n');
-  execFileSync('git', ['add', 'docs-as-built.md']);
-  execFileSync('git', ['commit', '-m', 'docs: reconcile fixture documentation']);
+  execFileSync(process.env.FAKE_GIT_PATH, ['add', 'docs-as-built.md']);
+  execFileSync(process.env.FAKE_GIT_PATH, ['commit', '-m', 'docs: reconcile fixture documentation']);
 } else if (prompt.includes('Take on the role of a senior developer')) {
   writeFileSync(process.env.FIXTURE_VERDICT_PATH, JSON.stringify({ verdict: 'APPROVED', blocking: [], nits: [], summary: 'documentation is covered' }));
 } else if (prompt.includes('Write ' + String.fromCharCode(96)) && prompt.includes('pr.md')) {
   writeFileSync(process.env.FIXTURE_PR_PATH, 'Title: Fixture description\\n\\nThe description is ready.\\n');
 } else {
   writeFileSync('implemented.txt', 'implemented\\n');
-  execFileSync('git', ['add', 'implemented.txt']);
-  execFileSync('git', ['commit', '-m', 'feat: implement fixture']);
+  execFileSync(process.env.FAKE_GIT_PATH, ['add', 'implemented.txt']);
+  execFileSync(process.env.FAKE_GIT_PATH, ['commit', '-m', 'feat: implement fixture']);
 }
 `,
   );

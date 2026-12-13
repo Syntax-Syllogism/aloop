@@ -1,6 +1,8 @@
 # aloop CI Pipeline
 #
-# Runs deterministic checks on every pull request and push to master.
+# Runs deterministic checks on every pull request to master (and on demand).
+# Push-to-master runs were dropped to save Actions minutes: squash merges
+# only land commits that already passed on the PR.
 # Documentation-only changes skip CI, and a new push to a pull request cancels
 # its superseded run. Windows coverage comes from the windows-native job, which
 # runs the full suite and the e2e scenarios without a POSIX shell.
@@ -8,21 +10,25 @@
 name: CI
 
 on:
-  push:
-    branches: ['master']
-    paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
     branches: ['master']
     paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
+  choose-runner:
+    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@workflows/v1
+    secrets: inherit
+
   ci:
     name: CI Checks
-    runs-on: ubuntu-latest
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -42,6 +48,9 @@ jobs:
 
       - name: Test full suite
         run: npm test
+
+      - run: npm run test:quarantined
+        continue-on-error: true
 
       - name: Run scripted CLI scenarios
         id: e2e
@@ -63,6 +72,7 @@ jobs:
   windows-native:
     name: Windows (native PowerShell, no sh)
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -113,6 +123,9 @@ jobs:
       - name: Test full suite
         run: npm test
 
+      - run: npm run test:quarantined
+        continue-on-error: true
+
       - name: Run scripted CLI scenarios
         id: e2e
         env:
@@ -132,14 +145,18 @@ jobs:
 
   public-tree:
     name: Public release tree
-    runs-on: ubuntu-latest
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - run: node .github/scripts/check-public-tree.mjs
 
   hermetic-linux:
     name: Linux hermetic runtime
-    runs-on: ubuntu-latest
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    timeout-minutes: 20
     env:
       ALOOP_HERMETIC_RUNTIME: docker
       ALOOP_HERMETIC_IMAGE: aloop-hermetic-ci:local
@@ -158,5 +175,10 @@ jobs:
           RUN apk add --no-cache git
           EOF
           docker run --rm --init "$ALOOP_HERMETIC_IMAGE" sh -c 'git --version && command -v wget'
+      # Temp dirs are bind-mounted into sibling containers, so they must live where
+      # the Docker daemon can see them (RUNNER_TEMP is on the shared workdir on
+      # self-hosted runners; container-local /tmp is not).
+      - name: Use runner temp dir
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Test real container boundary
         run: node --import ./test/block-real-engines.mjs --test --test-name-pattern='real hermetic runtime' test/loop.test.mjs

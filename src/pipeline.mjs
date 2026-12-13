@@ -28,7 +28,7 @@ import {
   latestEvidence,
   normalizeEvidencePlan,
 } from './evidence.mjs';
-import { buildEngineFailure } from './failure.mjs';
+import { autoModeUncheckedOnly, buildEngineFailure } from './failure.mjs';
 import { classifyRefChanges, GitFacade } from './git.mjs';
 import {
   hermeticEnvironment,
@@ -1062,6 +1062,22 @@ async function runAgent(phase, ctx, variables) {
         await warn(agentDiagnostic('agent-unconfirmed', phase.name, agent.name, agent.agent));
     }
     const usage = renderer.usage?.() ?? adapter.usage?.() ?? null;
+    // Claude exits 1 when auto mode could not check an action it then skipped,
+    // even though the turn completed. Treat that exit as a warning and let the
+    // phase's postconditions (artifacts, gate, review) decide the outcome.
+    let uncheckedWarning = null;
+    if (commandError?.code === 1 && !commandError.timedOut && autoModeUncheckedOnly(renderer.failure?.())) {
+      const denials = /** @type {{count?: number, tools?: string[]} | undefined} */ (
+        renderer.failure().permissionDenials
+      );
+      uncheckedWarning = {
+        code: 'auto-mode-unchecked',
+        message:
+          `${agent.name} exited 1 because auto mode could not check ${denials?.count ?? 'some'} action(s)` +
+          `${denials?.tools?.length ? ` (${denials.tools.join(', ')})` : ''}; continuing on the phase's own checks`,
+      };
+      commandError = undefined;
+    }
     const engineFailure = commandError ? buildEngineFailure(renderer.failure?.(), stderrSeen) : null;
 
     // Codex's Windows sandbox may prevent an otherwise successful writer from
@@ -1111,6 +1127,10 @@ async function runAgent(phase, ctx, variables) {
     const repositoryChange =
       [branchError?.message, worktreeChange, repositoryRefChange].filter(Boolean).join('\n') || null;
     const warnings = [];
+    if (uncheckedWarning) {
+      await warn(uncheckedWarning);
+      warnings.push({ code: uncheckedWarning.code });
+    }
     if (!repositoryChange && !commandError && refChanges?.ignored.length) {
       const refs = refChanges.ignored;
       const names = refs.slice(0, 10).join(', ');

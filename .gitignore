@@ -62,3 +62,6 @@ release.config.mjs
 /private-loop-configs/
 /*.loop-config.mjs
 /*-loop.config.mjs
+
+# Private nightly-bot state (ss-maint bots)
+.ss-bot/

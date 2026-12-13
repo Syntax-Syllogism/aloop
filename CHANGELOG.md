@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-13
+
+### Fixed
+
+- Continue the run after Claude exits with status 1 only when auto mode has unchecked actions remaining
+
 ## [0.14.3] - 2026-12-10
 
 ### Fixed

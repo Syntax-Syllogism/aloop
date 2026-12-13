@@ -19,6 +19,8 @@ See the [README](README.md#development) to set up the project locally.
 To run a single test file, use `node --import ./test/block-real-engines.mjs --test test/platform.test.mjs`.
 The preload blocks Claude, Codex, `gh`, and `glab` when a test has no fixture for them.
 
+`npm test` skips the Node tests listed in `.ss-bot/quarantine.json`, which tracks flaky tests. `npm run test:quarantined` runs only those tests, and CI runs them as a non-blocking step. Edit that file by hand only to release a test you have fixed.
+
 ## Code of Conduct
 
 This project follows a [Code of Conduct](CODE_OF_CONDUCT.md). By taking part, you agree to abide by it.

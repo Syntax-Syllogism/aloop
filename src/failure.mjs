@@ -11,6 +11,7 @@
 export const RESULT_TEXT_LIMIT = 500;
 export const ERROR_TEXT_LIMIT = 200;
 export const ERROR_COUNT_LIMIT = 5;
+export const AUTO_MODE_UNCHECKED = '[auto_mode_unchecked]';
 export const STDERR_TAIL_LINES = 20;
 export const STDERR_TAIL_BYTES = 2048;
 
@@ -80,11 +81,26 @@ export function summarizeClaudeResult(event) {
     detail.permissionDenials = { count: event.permission_denials.length, tools };
   }
   if (Array.isArray(event.errors) && event.errors.length) {
+    // Auto mode refusing to check an action is not a failure of the turn; the
+    // pipeline lets the phase's postconditions decide (see autoModeUncheckedOnly).
+    if (event.errors.every((error) => typeof error === 'string' && error.includes(AUTO_MODE_UNCHECKED))) {
+      detail.autoModeUncheckedOnly = true;
+    }
     detail.errors = event.errors
       .slice(0, ERROR_COUNT_LIMIT)
       .map((error) => boundedText(typeof error === 'string' ? error : (error?.message ?? error), ERROR_TEXT_LIMIT));
   }
   return detail;
+}
+
+/**
+ * True when Claude finished its turn and exited non-zero only because auto
+ * mode could not check some actions, which therefore did not run.
+ */
+export function autoModeUncheckedOnly(detail) {
+  return Boolean(
+    detail?.autoModeUncheckedOnly && detail.subtype === 'success' && detail.terminalReason === 'completed',
+  );
 }
 
 /** Merge an adapter result summary with a stderr tail; null when neither has content. */
