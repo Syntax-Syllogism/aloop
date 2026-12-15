@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import { signalProcessGroup } from './command.mjs';
 import { assertConfiguredRuntime, hermeticRuntimes, removeHermeticContainer } from './hermetic.mjs';
 import { operationalContext } from './operational-context.mjs';
-import { isActiveProcessAlive, isProcessAlive, readActiveProcess } from './run-lock.mjs';
+import { hasUnverifiedProcessIdentity, isActiveProcessAlive, isProcessAlive, readActiveProcess } from './run-lock.mjs';
 import { readRun } from './run-read.mjs';
 import { RunState, slugFor } from './state.mjs';
 
 export async function cancelRun(name, options = {}) {
-  const { cwd = process.cwd(), configPath } = /** @type {any} */ (options);
+  const { cwd = process.cwd(), configPath, signal = signalTarget } = /** @type {any} */ (options);
   const context = await operationalContext(cwd, configPath);
   const slug = slugFor(name);
   if (!slug) throw new Error('A run name is required.');
@@ -24,8 +24,10 @@ export async function cancelRun(name, options = {}) {
   const cancelledAt = new Date().toISOString();
   let killedPid = null;
   let activeProcess = run.lock.activeProcess;
-  if (!isActiveProcessAlive(activeProcess) && run.lock.owner?.pid && run.lock.owner.pid !== process.pid) {
-    activeProcess = (await discoverActiveProcess(run.summary.runDir, run.lock.owner.pid)) ?? activeProcess;
+  const owner = run.lock.owner;
+  const runner = owner?.pid !== process.pid && isProcessAlive(owner?.pid, owner?.processIdentity) ? owner : null;
+  if (!isActiveProcessAlive(activeProcess) && runner) {
+    activeProcess = (await discoverActiveProcess(run.summary.runDir, runner)) ?? activeProcess;
   }
   let runtimes;
   const validateContainerRuntime = async (container) => {
@@ -34,20 +36,16 @@ export async function cancelRun(name, options = {}) {
     assertConfiguredRuntime(container, runtimes);
   };
   await validateContainerRuntime(activeProcess?.container);
-  if (activeProcess && !activeProcess.container && !(await stopProcesses([activeProcess]))) {
+  if (activeProcess && !activeProcess.container && !(await stopProcesses([activeProcess], signal))) {
     throw new Error(`Cancellation timed out for run "${name}"; its lock was retained.`);
   }
-  const runnerTargets = [];
-  if (run.lock.owner?.pid && run.lock.owner.pid !== process.pid && run.lock.active) {
-    killedPid = run.lock.owner.pid;
-    runnerTargets.push({ pid: run.lock.owner.pid });
+  if (runner && isActiveProcessAlive(runner)) {
+    killedPid = runner.pid;
+    if (!(await stopProcesses([runner], signal))) {
+      throw new Error(`Cancellation timed out for run "${name}"; its lock was retained.`);
+    }
   }
-  if (runnerTargets.length && !(await stopProcesses(runnerTargets))) {
-    throw new Error(`Cancellation timed out for run "${name}"; its lock was retained.`);
-  }
-  if (
-    !(await stopActiveProcessesAfterRunner(run.summary.runDir, runnerTargets[0]?.pid ?? null, validateContainerRuntime))
-  ) {
+  if (!(await stopActiveProcessesAfterRunner(run.summary.runDir, runner, validateContainerRuntime, signal))) {
     throw new Error(`Cancellation timed out for run "${name}"; its lock was retained.`);
   }
 
@@ -74,8 +72,11 @@ export async function cancelRun(name, options = {}) {
   return { ...refreshed.summary, killedPid, status: 'cancelled' };
 }
 
-function signalProcess(pid, signal) {
-  if (!isProcessAlive(pid) || pid === process.pid) return false;
+function signalProcess(target, signal) {
+  const { pid, processIdentity } = target;
+  if (pid === process.pid || hasUnverifiedProcessIdentity(processIdentity) || !isProcessAlive(pid, processIdentity)) {
+    return false;
+  }
   try {
     process.kill(pid, signal);
     return true;
@@ -98,47 +99,65 @@ async function waitForProcessesToStop(targets, timeoutMs) {
   return !watched.some(isActiveProcessAlive);
 }
 
-async function discoverActiveProcess(runDir, runnerPid) {
+async function discoverActiveProcess(runDir, runner) {
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const activeProcess = await readActiveProcess(runDir);
     if (activeProcess?.container || (activeProcess && isActiveProcessAlive(activeProcess))) return activeProcess;
-    if (!isProcessAlive(runnerPid)) return null;
+    if (!isActiveProcessAlive(runner)) return null;
     await new Promise((resolveWait) => setTimeout(resolveWait, 25));
   }
   return null;
 }
 
-async function stopActiveProcessesAfterRunner(runDir, runnerPid, validateContainerRuntime) {
+async function stopActiveProcessesAfterRunner(runDir, runner, validateContainerRuntime, signal) {
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const activeProcess = await readActiveProcess(runDir);
     await validateContainerRuntime(activeProcess?.container);
-    if (activeProcess && isActiveProcessAlive(activeProcess) && !(await stopProcesses([activeProcess]))) {
+    if (activeProcess && isActiveProcessAlive(activeProcess) && !(await stopProcesses([activeProcess], signal))) {
       return false;
     }
 
     const remainingProcess = await readActiveProcess(runDir);
-    const runnerAlive = runnerPid !== null && isProcessAlive(runnerPid);
+    const runnerAlive = isActiveProcessAlive(runner);
     if (!runnerAlive && (!remainingProcess || !isActiveProcessAlive(remainingProcess))) return true;
     await new Promise((resolveWait) => setTimeout(resolveWait, 25));
   }
   return false;
 }
 
-function signalTarget(target, signal) {
-  if (process.platform === 'win32') return signalProcessGroup(target.pid, signal);
-  if (target.processGroupId && signalProcessGroup(target.processGroupId, signal)) return true;
-  return signalProcess(target.pid, signal);
+export function signalTarget(target, signal) {
+  const { pid, processGroupId, processIdentity } = target;
+  if (pid === process.pid || hasUnverifiedProcessIdentity(processIdentity)) return false;
+  if (process.platform === 'win32') {
+    if (processIdentity !== undefined && !isProcessAlive(pid, processIdentity)) return false;
+    return signalProcessGroup(pid, signal, { onFailure: () => signalProcess(target, signal) });
+  }
+  if (processGroupId && (processIdentity === undefined || processGroupId === pid)) {
+    if (processIdentity !== undefined && !isProcessAlive(pid, processIdentity)) return false;
+    if (signalProcessGroup(processGroupId, signal)) return true;
+  }
+  return signalProcess(target, signal);
 }
 
-async function stopProcesses(targets) {
+async function stopProcesses(targets, signal) {
   const watched = targets.filter(
     ({ pid, processGroupId }) =>
       (Number.isInteger(processGroupId) && processGroupId > 0 && processGroupId !== process.pid) ||
       (Number.isInteger(pid) && pid > 0 && pid !== process.pid),
   );
   if (!watched.length) return true;
-  for (const target of watched) signalTarget(target, 'SIGTERM');
+  for (const target of watched) {
+    if (!isActiveProcessAlive(target)) continue;
+    if (hasUnverifiedProcessIdentity(target.processIdentity)) {
+      throw new Error(
+        `Cannot cancel process ${target.pid} without a verified process identity; the run lock was retained.`,
+      );
+    }
+    signal(target, 'SIGTERM');
+  }
   if (await waitForProcessesToStop(watched, 1000)) return true;
-  for (const target of watched) signalTarget(target, 'SIGKILL');
+  for (const target of watched) {
+    if (isActiveProcessAlive(target)) signal(target, 'SIGKILL');
+  }
   return waitForProcessesToStop(watched, 5000);
 }

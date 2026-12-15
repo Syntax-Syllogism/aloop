@@ -5,6 +5,8 @@ description: Run aloop phases with existing CLI agent definitions and diagnose t
 
 # Named agents
 
+This guide covers `engines.<phase>.agent` personas. It is unrelated to `aloop agents install`, which copies project guidance into a repository; see [Installing project agent guidance](loop.md#installing-project-agent-guidance).
+
 Select an existing CLI persona on an engine entry:
 
 ```js

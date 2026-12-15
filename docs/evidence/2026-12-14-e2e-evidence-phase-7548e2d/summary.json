@@ -1,0 +1,31 @@
+{
+  "scenario": "e2e-evidence",
+  "fixtureScenario": "evidence-phase",
+  "startedAt": "2026-12-14T09:18:51.373Z",
+  "finishedAt": "2026-12-14T09:18:54.562Z",
+  "commit": "7548e2d4f43541e8b36587027135b2559b8bfb19",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Run completes",
+      "outcome": "passed"
+    },
+    {
+      "name": "Selected scenario passed",
+      "outcome": "passed"
+    },
+    {
+      "name": "One evidence commit directly follows approval",
+      "outcome": "passed"
+    },
+    {
+      "name": "Evidence commit only contains summaries under docs/evidence",
+      "outcome": "passed"
+    },
+    {
+      "name": "Published PR body includes the evidence receipt",
+      "outcome": "passed"
+    }
+  ]
+}

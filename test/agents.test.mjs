@@ -1,3 +1,4 @@
+import './fast-process-identity.mjs';
 import { stubCommand } from './stub-command.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

@@ -153,7 +153,13 @@ export function createNetworkMonitor({
         const line = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
         if (!line) return;
         const event = parseEvent(line);
-        const candidates = event ? [...diagnosticStrings(event)] : [line];
+        const diagnosticEvent =
+          !event ||
+          engine !== 'claude' ||
+          ['system', 'api_error', 'error'].includes(event.type) ||
+          (event.type === 'result' && event.is_error === true);
+        let candidates = [line];
+        if (event) candidates = diagnosticEvent ? [...diagnosticStrings(event)] : [];
         const at = now();
         const usage = engine ? firstMatch(candidates, (candidate) => detectUsageLimit(candidate, engine)) : null;
         if (usage) {

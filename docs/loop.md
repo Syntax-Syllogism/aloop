@@ -93,7 +93,7 @@ Aloop reports each network incident once, as soon as the first diagnostic appear
 
 These notices leave the running command and its configured retry policy in control. aloop doesn't retry or pause on a network problem.
 
-Only an engine's own diagnostics count. Lines from files, diffs, or command output that an agent prints or reads are ignored, even when they quote a network error.
+Only an engine's own diagnostics count, for network problems and usage limits alike. For Claude's JSON output, that means system, API error, and error events, and results that report an error. Assistant text and thinking are ignored. Lines from files, diffs, or command output that an agent prints or reads are ignored too, even when they quote a network error or a usage limit.
 
 When Codex or Claude reports a usage limit, aloop prints one notice with the reset time the engine gave, if any:
 
@@ -127,6 +127,16 @@ some-task-source fetch 123 | aloop --task-file - --name my-spec
 ```
 
 Add `--yes` to run unattended. If there's no controlling terminal, the runner reports an error and asks for `--yes`. `--dry-run` doesn't need `--yes`.
+
+## Installing project agent guidance
+
+Run `aloop agents install` in the project that should receive guidance. To target a different project, change to its directory first. Use `aloop agents install --agent codex --yes` to select an agent and skip prompts. Omit `--agent` to let the installer select agents through its normal detection or prompts.
+
+The command copies the bundled `aloop-usage` skill into the project's skill directories for the selected agents and adds a managed block to `AGENTS.md`. Rerun the command after upgrading aloop to refresh both. Existing instructions around the managed block are preserved. If the skill installs but updating `AGENTS.md` fails, correct the reported file issue and rerun setup.
+
+Setup uses `npx` from npm. aloop itself runs on Node.js 22.1 or newer, but setup needs 22.20 or newer for the pinned Vercel `skills@1.11.0` installer. Install Node.js with npm and put `npx` on PATH. The first run may need npm registry access. On Windows, standard npm shims are supported through the adjacent npm installation. Setup uses project scope and copy mode and skips changes to `skills-lock.json` and `.gitignore`.
+
+To update the pin in `src/agent-setup.mjs`, verify the new release's [add options](https://github.com/vercel-labs/skills/blob/main/docs/commands.md), its install and cancellation results, and both CLI commands in a packed install. Run `aloop agents install --help` to see setup options without running prerequisite checks.
 
 ## Getting started
 
@@ -340,7 +350,7 @@ Set `maxRounds` and any phase-level or `retry.maxRounds` limit to a positive int
 
 `remote` is where the `publish` phase pushes. If unset, aloop detects one and prefers `origin`. Set it explicitly in any repo with several remotes, since pushing a feature branch to the wrong one can't be undone by the run. A configured remote that doesn't exist fails before any phase runs.
 
-`publish` defaults to `{ backend: 'github', draft: true }`. The bundled GitHub and GitLab backends need signed-in `gh` and `glab` CLIs. Both push without force, then verify the remote branch SHA and the PR or MR URL, number, base, head SHA, and draft state. To use your own, set `publish.backend` to an object with `precheck`, `view`, `create`, and `update`. See [Publishing](publishing.md) for backend setup, the description format, the operation contract, and failure behavior.
+`publish` defaults to `{ backend: 'github', draft: true }`. The bundled GitHub and GitLab backends need signed-in `gh` and `glab` CLIs. Both push without force except when replacing aloop's own recorded evidence commit, which uses `--force-with-lease` pinned to `replacesEvidenceSha`. Both verify the remote branch SHA and the PR or MR URL, number, base, head SHA, and draft state. To use your own, set `publish.backend` to an object with `precheck`, `view`, `create`, and `update`. See [Publishing](publishing.md) for the lease exception, backend setup, the description format, the operation contract, and failure behavior.
 
 Use `--base-branch feat/a` to build and open a stacked PR on top of another local branch. That branch must exist locally. The flag doesn't fetch remote-only refs.
 

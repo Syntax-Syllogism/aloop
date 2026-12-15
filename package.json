@@ -1,6 +1,6 @@
 {
   "name": "@syntax-syllogism/aloop",
-  "version": "0.14.4",
+  "version": "0.15.0",
   "description": "Syntax & Syllogism agentic loop runner.",
   "type": "module",
   "exports": {
@@ -23,6 +23,7 @@
     "prompts",
     "examples",
     "presets",
+    "skills",
     "CHANGELOG.md",
     "README.md",
     "LICENSE"

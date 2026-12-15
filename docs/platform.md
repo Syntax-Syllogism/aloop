@@ -61,6 +61,8 @@ PowerShell shim; shim-backed engines continue to receive prompts over stdin.
 
 This lets agent CLIs and the default shell work when their Windows launchers are on `PATH`.
 
+`aloop agents install` and `aloop-eval agents install` run the pinned `skills` installer through `npx`. On Windows they locate npm's `npx-cli.js` beside the `npx` shim and run it with Node directly, so skill arguments and agent names never pass through `cmd.exe`. If `npx` is missing, setup fails before it touches `AGENTS.md`. Install Node.js with npm, then make sure `npx` is on `PATH`.
+
 A `.cmd` or `.bat` shim runs through `cmd.exe`. That limits the command line to about 8191 characters and mangles newlines and metacharacters (`% ! & | < >`). A large prompt passed as an argument through such a shim arrives truncated or garbled. The Gemini adapter avoids this by sending its prompt on stdin instead. An adapter can return an `input` string, and the runner writes it to the child's stdin. Gemini's Windows launcher is a shim, so a prompt on the command line would be corrupted.
 
 On timeout, aloop ends the Windows process tree with `taskkill /PID /T /F`. On POSIX it uses detached process groups and group signals. Either way, a timeout or cancellation cleans up child processes.
@@ -75,12 +77,22 @@ Piped task input doesn't provide confirmation input. A piped run can stay intera
 some-task-source fetch 123 | aloop --task-file - --name my-spec --yes
 ```
 
+## Process identity
+
+Run locks and active-command records store the OS start identity of their process, so a reused PID isn't mistaken for a live aloop process. aloop reads it per platform:
+
+- Linux: the kernel boot ID from `/proc/sys/kernel/random/boot_id` and the process start time from `/proc/<pid>/stat`.
+- macOS: the kernel process start time in seconds and microseconds from `proc_pidinfo`, queried through the system `osascript` runtime.
+- Windows: the process start time from `Get-Process` in PowerShell. Each read starts `powershell.exe`, so it costs more than on POSIX.
+
+If aloop can't read its own identity, it refuses to take a new run lock. If the identity probe fails when a command starts, aloop protects the command while its PID or process group exists. Cancel requires a verifiable identity for that command. See [Concurrent-run protection](run-state.md#concurrent-run-protection).
+
 ## Verification
 
 `test/platform.test.mjs` covers the platform seams, and `test/loop.test.mjs` covers the structured and per-platform command model. `.github/workflows/ci.yml` runs four jobs:
 
-- `ci` runs on Ubuntu and Windows. Ubuntu runs the full suite, then the scripted CLI scenarios (`node test/e2e/run.mjs --scenario all`). Windows runs `test/platform.test.mjs` and `test/operations.test.mjs` through the runner's Bash shell, with Git Bash's `sh` on `PATH`, so the platform suite includes a real `.cmd` launch through `ComSpec`.
-- `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the platform suite, a named subset of the command-model tests in `test/loop.test.mjs`, and the scripted CLI scenarios (`--scenario all`) with no POSIX shell on `PATH`. The scenario harness builds its `git.exe` and `gh.exe` stubs as executables on this path; see [Windows stubs](self-evidence.md#windows-stubs). When a scenario step fails, CI uploads its `--out` evidence directory along with the retained fixtures' CLI output and run state.
+- `ci` runs on Linux. It runs the type check, the full suite, the quarantined tests as a non-blocking step, and the scripted CLI scenarios (`node test/e2e/run.mjs --scenario all`). It doesn't run on Windows.
+- `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the full suite, the quarantined tests as a non-blocking step, and the scripted CLI scenarios (`--scenario all`) with no POSIX shell on `PATH`. This is the only job that covers Windows. The scenario harness builds its `git.exe` and `gh.exe` stubs as executables on this path; see [Windows stubs](self-evidence.md#windows-stubs). When a scenario step fails, CI uploads its `--out` evidence directory along with the retained fixtures' CLI output and run state.
 - `public-tree` runs `.github/scripts/check-public-tree.mjs` against the public release tree.
 - `hermetic-linux` builds a small Alpine image with Git, sets `ALOOP_HERMETIC_RUNTIME=docker` and `ALOOP_HERMETIC_IMAGE`, and runs the "real hermetic runtime" test in `test/loop.test.mjs`.
 

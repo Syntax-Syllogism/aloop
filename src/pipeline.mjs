@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createLogWriter } from './log-writer.mjs';
 import packageJson from '../package.json' with { type: 'json' };
 import {
   adapterFor,
@@ -408,6 +409,7 @@ async function runGate(phase, ctx) {
     log(`  $ ${display}`);
     const commandStarted = performance.now();
     const network = ctx.network.observe(phase.name, 'gate', ctx.state.data.phaseStartedAt);
+    const writer = createLogWriter(logFile);
     try {
       // Shell-form commands run through a shell on purpose: they are
       // user-authored strings that routinely need quoting, pipes, `&&`, and
@@ -431,13 +433,13 @@ async function runGate(phase, ctx) {
         onOutput: (text, stream) => {
           writeOutput(text);
           network.write(text, stream);
-          void tee(logFile, text);
+          writer.write(text);
         },
       });
       gateReceipts.push({ command: display, exitCode: 0, durationMs: Math.round(performance.now() - commandStarted) });
     } catch (error) {
       if (error.containerCleanupFailed) throw error;
-      await tee(logFile, `\n${error.output ?? error.message}\n`);
+      writer.write(`\n${error.output ?? error.message}\n`);
       gateReceipts.push({
         command: display,
         exitCode: typeof error.code === 'number' ? error.code : null,
@@ -452,7 +454,11 @@ async function runGate(phase, ctx) {
         execution: execution.policy,
       };
     } finally {
-      await network.end();
+      try {
+        await network.end();
+      } finally {
+        await writer.close();
+      }
     }
   }
   return { ok: true, gateReceipts, durationMs: Math.round(performance.now() - started), execution: execution.policy };
@@ -658,7 +664,7 @@ async function runEvidence(phase, ctx, variables, { disabled, rerun }) {
       const path = join(logs, `evidence-${name}.log`);
       await tee(path, `\n=== ${new Date().toISOString()} ===\n`);
       log(`  running evidence scenario ${name}`);
-      let writes = Promise.resolve();
+      const writer = createLogWriter(path);
       try {
         await runPhaseCommand(
           {
@@ -670,17 +676,14 @@ async function runEvidence(phase, ctx, variables, { disabled, rerun }) {
             cwd: ctx.worktree,
             timeoutMs: config.timeoutMs,
             activeProcessPath: ctx.activeProcessPath,
-            onOutput: (text) => {
-              writes = writes.then(() => tee(path, text));
-            },
+            onOutput: writer.write,
           },
         );
       } catch (error) {
-        await writes;
-        await tee(path, `\n${error.message}\n`);
+        writer.write(`\n${error.message}\n`);
         throw error;
       } finally {
-        await writes;
+        await writer.close();
       }
     },
   });
@@ -779,6 +782,8 @@ async function runSetup(commands, ctx) {
     const { display } = normalized;
     log(`  $ ${display}`);
     const network = ctx.network.observe('setup', 'setup', ctx.state.data.phaseStartedAt);
+    const writer = createLogWriter(logFile);
+    let commandError;
     try {
       const invocation = commandInvocation(normalized, ctx.config.shell);
       await runCommand(invocation.command, invocation.args, {
@@ -788,19 +793,26 @@ async function runSetup(commands, ctx) {
         onOutput: (text, stream) => {
           writeOutput(text);
           network.write(text, stream);
-          void tee(logFile, text);
+          writer.write(text);
         },
       });
     } catch (error) {
-      await network.end();
-      const detail = error.output ?? error.message;
+      commandError = error;
+    } finally {
+      try {
+        await network.end();
+      } finally {
+        await writer.close();
+      }
+    }
+    if (commandError) {
+      const detail = commandError.output ?? commandError.message;
       throw networkError(
         ctx,
         'setup',
-        new Error(`Worktree setup failed for \`${display}\`: ${detail}`, { cause: error }),
+        new Error(`Worktree setup failed for \`${display}\`: ${detail}`, { cause: commandError }),
       );
     }
-    await network.end();
   }
 }
 
@@ -1022,12 +1034,12 @@ async function runAgent(phase, ctx, variables) {
     }
     const renderer = adapter.createRenderer?.() ?? passthroughRenderer();
     let bytesEmitted = 0;
-    const pendingLogWrites = [];
+    const writer = createLogWriter(logFile);
     const emit = (text) => {
       if (!text) return;
       bytesEmitted += Buffer.byteLength(text);
       writeOutput(text);
-      pendingLogWrites.push(tee(logFile, text));
+      writer.write(text);
     };
     const refsBefore = artifactOnly ? await ctx.git.refs() : null;
     const statusBefore = artifactOnly ? await ctx.git.status() : null;
@@ -1053,8 +1065,12 @@ async function runAgent(phase, ctx, variables) {
       commandError = error;
     } finally {
       // A killed or failed run still has a partial line worth reading.
-      emit(renderer.end());
-      await Promise.all([network.end(), ...pendingLogWrites]);
+      try {
+        emit(renderer.end());
+        await network.end();
+      } finally {
+        await writer.close();
+      }
     }
     if (agent.agent && adapter.agentSupport === 'delegate') {
       agentStatus = renderer.agentInvoked?.(agent.agent) === true ? 'confirmed' : 'unconfirmed';

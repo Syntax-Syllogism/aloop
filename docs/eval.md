@@ -18,6 +18,12 @@ The spec is a module that exports a task `corpus` array and a config `matrix` ar
 
 By default the command prints a table with one row per cell, then a summary table with one row per config. With `--json`, stdout holds only the JSON document with `results` and `summaries`. Run progress goes to stderr. `aloop-eval --help` lists the options, and `aloop-eval --version` prints the package version.
 
+## Installing project agent guidance
+
+Run `aloop-eval agents install` in the project that should receive guidance. For another project, change to its directory first. Use `aloop-eval agents install --agent codex --yes` for unattended setup with a selected agent.
+
+Setup copies the bundled `aloop-eval-usage` skill into the project's skill directories and adds or refreshes the evaluator's managed block in `AGENTS.md`. You can install both aloop skills in the same project. Run `aloop-eval agents install --help` for options and see [setup prerequisites and installer details](loop.md#installing-project-agent-guidance).
+
 ## Spec file
 
 ```js

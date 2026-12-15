@@ -30,7 +30,7 @@ The derived status is one of `running`, `interrupted`, `completed`, `stalled`, `
 
 ## Watching runs
 
-`watch` polls one or more repositories and writes one compact NDJSON object for each change it sees. It never writes run output or manifest contents. It polls every 15 seconds by default. Use `--interval` to change that, with a minimum of 1 second. A change that starts and ends between polls is coalesced, so only the net state is reported.
+`watch` polls one or more repositories and writes one event for each change it sees. It polls every 15 seconds by default. Use `--interval` to change that, with a minimum of 1 second. A change that starts and ends between polls is coalesced, so only the net state is reported.
 
 ```sh
 # Stream changes from multiple repositories
@@ -41,6 +41,9 @@ aloop watch --once --timeout 30m --only status --repo ../warden-app
 
 # Include a snapshot so changes between starting aloop and watch are visible
 aloop watch --initial --repo .
+
+# Monitor a run with one short line per event
+aloop watch aloop-x --format compact
 ```
 
 - Positional run names limit events to matching run slugs.
@@ -48,7 +51,15 @@ aloop watch --initial --repo .
 - `--only status` hides phase-only, `decision`, evidence, and network events.
 - `--initial` writes a `snapshot` event for every run found on the first poll. Snapshots don't end `--once` or reset its idle timeout.
 
-Every line has a `type` and a UTC `at` timestamp:
+NDJSON is the default and the stable interface for scripts. Use `--format json` to select it explicitly. Use `--format compact` to show the local time, run name, change, and relevant details such as a verdict, stall reason, or PR URL. When watching multiple repositories, compact output prefixes each run name with its repository directory name. Compact lines are single-line, and free text (a stall reason, judge decision message, or scenario name) is cut to 120 characters. NDJSON keeps the full decision message and cuts stall reasons at 300 characters. Both formats emit the same events and respect the same filters.
+
+```text
+15:52:10 aloop-x  implement → gate  running
+16:04:31 aloop-x  review  running → stalled  gate failed twice
+16:20:02 aloop-x  publish  running → completed  APPROVED  https://github.com/o/r/pull/1
+```
+
+Each NDJSON event has a `type` and a UTC `at` timestamp.
 
 | Type                         | Meaning                                                | `from` / `to`             |
 | ---------------------------- | ------------------------------------------------------ | ------------------------- |
@@ -118,6 +129,8 @@ aloop clean --yes --branches
 
 `clean` considers only runs with derived status `completed` whose `updatedAt` (or `startedAt` if that's missing) is at least the given number of days old. The default is 30 days.
 
+Before removing a candidate, `clean` acquires its run lock and checks eligibility again. It skips candidates with an active lock or a status change that makes them ineligible.
+
 Without `--yes`, it previews the candidates and changes nothing. `--dry-run` asks for the same preview explicitly. With `--yes`, Git removes registered external worktrees that aloop created before aloop removes their run directories. Manually created checkouts and legacy checkouts with unknown ownership are preserved, including with `--force`. If another retained run uses an aloop-owned checkout, the checkout and its owner's run record are kept. If a worktree is already gone, aloop prunes stale Git metadata and removes the run directory. An existing unregistered directory is left in place.
 
 Worktrees with uncommitted changes, including untracked files, and their run directories are kept by default. Commit or stash changes before retrying, or pass `--force` to discard them. Cleanup lists successful removals and failures separately. The exit code is 1 if any candidate fails, including with `--json`.
@@ -126,7 +139,7 @@ Pass `--branches` to also delete each removed run's local branch when its tip is
 
 ## Diagnosing local prerequisites
 
-Doctor also checks every configured named agent, including specialized reviewers: whether it is resolvable, committed where worktrees can see it, and able to write artifacts. See [Named agents](agents.md#doctor). Agent warnings render as `⚠`, with an indented `→` hint and docs link. They keep `ok: true` and exit zero; the summary becomes `Doctor: OK (N warnings)`. JSON checks expose `warn`, `hint`, `docs`, and the diagnostic `code`.
+Doctor also checks every configured named agent, including specialized reviewers: whether it is resolvable, committed where worktrees can see it, and able to write artifacts. See [Named agents](agents.md#checking-your-setup). Agent warnings render as `⚠`, with an indented `→` hint and docs link. They keep `ok: true` and exit zero; the summary becomes `Doctor: OK (N warnings)`. JSON checks expose `warn`, `hint`, `docs`, and the diagnostic `code`.
 
 ```sh
 aloop doctor

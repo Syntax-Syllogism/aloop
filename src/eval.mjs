@@ -22,7 +22,7 @@ const exec = promisify(execFile);
  * @property {string} id
  * @property {Record<string, string>} [files] - initial repo contents, relative to the fixture root
  * @property {string} [task] - inline task text written to the run's task file
- * @property {string[]} [gate] - visible gate commands (what the loop enforces)
+ * @property {import('./types.js').CommandEntry[]} [gate] - visible gate commands (what the loop enforces)
  * @property {import('./types.js').CommandEntry[]} [heldOutCheck] - hidden verification commands run after approval
  * @property {string[]} [phases] - phase list override (default: implement, gate, review)
  */

@@ -1,3 +1,4 @@
+import { fastProcessIdentityEnv } from './fast-process-identity.mjs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -775,7 +776,7 @@ test('clean CLI exits 1 for dirty runs and separates failures from removals', as
   await writeFile(join(dirty.worktree, 'untracked.txt'), 'keep me');
   const args = [cli, 'clean', '--yes'];
 
-  await assert.rejects(exec(process.execPath, args, { cwd: root }), (error) => {
+  await assert.rejects(exec(process.execPath, args, { cwd: root, env: fastProcessIdentityEnv() }), (error) => {
     assert.ok(error instanceof Error);
     assert.equal(error.code, 1);
     assert.equal(error.stderr, '');
@@ -785,21 +786,24 @@ test('clean CLI exits 1 for dirty runs and separates failures from removals', as
     );
     return true;
   });
-  await assert.rejects(exec(process.execPath, [...args, '--json'], { cwd: root }), (error) => {
-    assert.ok(error instanceof Error);
-    assert.equal(error.code, 1);
-    const result = JSON.parse(error.stdout);
-    assert.deepEqual(result.removed, []);
-    assert.equal(result.errors[0].code, 'dirty-worktree');
-    assert.deepEqual(result.details, []);
-    assert.equal(result.force, false);
-    assert.equal(result.branches, false);
-    return true;
-  });
+  await assert.rejects(
+    exec(process.execPath, [...args, '--json'], { cwd: root, env: fastProcessIdentityEnv() }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.code, 1);
+      const result = JSON.parse(error.stdout);
+      assert.deepEqual(result.removed, []);
+      assert.equal(result.errors[0].code, 'dirty-worktree');
+      assert.deepEqual(result.details, []);
+      assert.equal(result.force, false);
+      assert.equal(result.branches, false);
+      return true;
+    },
+  );
   const missing = await completedTree(root, 'missing');
   await rm(missing.worktree, { recursive: true });
   await completedTree(root, 'clean');
-  await assert.rejects(exec(process.execPath, args, { cwd: root }), (error) => {
+  await assert.rejects(exec(process.execPath, args, { cwd: root, env: fastProcessIdentityEnv() }), (error) => {
     assert.ok(error instanceof Error);
     assert.equal(error.code, 1);
     assert.match(
@@ -808,7 +812,7 @@ test('clean CLI exits 1 for dirty runs and separates failures from removals', as
     );
     return true;
   });
-  const { stdout } = await exec(process.execPath, [...args, '--force'], { cwd: root });
+  const { stdout } = await exec(process.execPath, [...args, '--force'], { cwd: root, env: fastProcessIdentityEnv() });
   assert.match(stdout, /^Removed 1 run\(s\)\.\r?\n  dirty/);
 });
 
@@ -818,16 +822,19 @@ test('clean CLI reports branch cleanup failures for removed runs separately', as
   await ageRun(await completedRun(root, 'merged'));
   await git(root, 'branch', 'feat/merged');
   await writeFile(join(root, '.git', 'refs', 'heads', 'feat', 'merged.lock'), '');
-  await assert.rejects(exec(process.execPath, [cli, 'clean', '--yes', '--branches'], { cwd: root }), (error) => {
-    assert.ok(error instanceof Error);
-    assert.equal(error.code, 1);
-    assert.equal(error.stderr, '');
-    assert.match(
-      error.stdout,
-      /^Removed 1 run\(s\)\.\r?\n  merged\r?\nBranch cleanup failed for 1 removed run\(s\):\r?\n  merged:/,
-    );
-    return true;
-  });
+  await assert.rejects(
+    exec(process.execPath, [cli, 'clean', '--yes', '--branches'], { cwd: root, env: fastProcessIdentityEnv() }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.code, 1);
+      assert.equal(error.stderr, '');
+      assert.match(
+        error.stdout,
+        /^Removed 1 run\(s\)\.\r?\n  merged\r?\nBranch cleanup failed for 1 removed run\(s\):\r?\n  merged:/,
+      );
+      return true;
+    },
+  );
   assert.deepEqual(await listRuns({ cwd: root }), []);
   assert.equal(await git(root, 'branch', '--list', 'feat/merged'), 'feat/merged');
 });
@@ -911,6 +918,8 @@ test('watch parsing accepts multiple names and repos and validates watch-only op
   assert.throws(() => parseLoopArgs(['watch', '--timeout', 'soon']), /--timeout must be a duration/);
   assert.throws(() => parseLoopArgs(['watch', '--only', 'phase']), /--only must be status/);
   assert.throws(() => parseLoopArgs(['list', '--once']), /only valid with watch/);
+  assert.throws(() => parseLoopArgs(['watch', '--format', 'yaml']), /--format must be json or compact/);
+  assert.throws(() => parseLoopArgs(['list', '--format', 'compact']), /--format.*only valid with watch/);
 });
 
 test('watch snapshots existing runs and coalesces simultaneous status and phase changes', async () => {
@@ -1017,7 +1026,7 @@ test('watch emits one decision event per new judge decision and review override'
   );
 });
 
-test('watch --only status suppresses judge decision events', async () => {
+test('watch --only status suppresses judge decision events', async (t) => {
   const root = await fixture();
   const state = await RunState.open(join(root, '.loop/runs'), 'quiet-judge', { name: 'quiet-judge' });
   await state.record({ status: 'running', currentPhase: 'review' });
@@ -1028,8 +1037,13 @@ test('watch --only status suppresses judge decision events', async () => {
     snapshotWritten = resolve;
   });
   const args = parseLoopArgs(['watch', '--only', 'status', '--initial', '--once']);
+  // A failed assertion below would otherwise leave the --once watch polling
+  // forever and hang the whole test file until its timeout.
+  const controller = new AbortController();
+  t.after(() => controller.abort());
   const watching = watchCommand(/** @type {any} */ ({ ...args, intervalMs: 20 }), {
     cwd: root,
+    signal: controller.signal,
     output: {
       write: (line, callback) => {
         output.push(line);
@@ -1290,6 +1304,95 @@ test('watch timeout emits one NDJSON timeout event and returns exit code 2', asy
   });
   assert.equal(result, 2);
   assert.equal(JSON.parse(output[0]).type, 'timeout');
+});
+
+test('watch compact timeout emits one line and returns exit code 2', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const output = [];
+  const result = await watchCommand(parseLoopArgs(['watch', '--format', 'compact', '--timeout', '0.01s']), {
+    cwd: root,
+    output: { write: (line) => output.push(line) },
+  });
+  assert.equal(result, 2);
+  assert.equal(output.length, 1);
+  assert.match(output[0], /^\d{2}:\d{2}:\d{2} timeout  idle \d+(?:\.\d+)?[sm]\n$/);
+});
+
+test('watch compact honors the run filter and waits for a status change after its snapshot', async (t) => {
+  const root = await fixture();
+  await completedRun(root, 'ignored');
+  const state = await RunState.open(join(root, '.loop/runs'), 'filtered', { name: 'filtered' });
+  await state.record({ status: 'running', currentPhase: 'implement' });
+  const args = parseLoopArgs([
+    'watch',
+    'filtered',
+    '--format',
+    'compact',
+    '--initial',
+    '--once',
+    '--only',
+    'status',
+    '--interval',
+    '1',
+    '--timeout',
+    '10s',
+  ]);
+  const output = [];
+  const controller = new AbortController();
+  t.after(async () => {
+    controller.abort();
+    await state.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  let snapshotWritten;
+  const snapshot = new Promise((resolve) => {
+    snapshotWritten = resolve;
+  });
+  const watching = watchCommand(args, {
+    cwd: root,
+    signal: controller.signal,
+    output: {
+      write: (line) => {
+        output.push(line);
+        snapshotWritten(undefined);
+      },
+    },
+  });
+  await Promise.race([snapshot, watching.then((code) => assert.fail('Watch exited before its snapshot: ' + code))]);
+  assert.match(output[0], /^\d{2}:\d{2}:\d{2} filtered  snapshot  implement  running\n$/);
+  await state.record({ status: 'completed', currentPhase: 'gate' });
+  await state.release();
+  assert.equal(await watching, 0);
+  assert.equal(output.length, 2);
+  assert.match(output[1], /^\d{2}:\d{2}:\d{2} filtered  gate  running → completed\n$/);
+});
+
+test('watch explicit json and the default use the same event serialization', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await completedRun(root, 'existing');
+  async function snapshot(options) {
+    const controller = new AbortController();
+    const output = [];
+    assert.equal(
+      await watchCommand(parseLoopArgs(['watch', '--initial', ...options]), {
+        cwd: root,
+        signal: controller.signal,
+        output: {
+          write: (line) => {
+            output.push(line);
+            controller.abort();
+          },
+        },
+      }),
+      0,
+    );
+    assert.equal(output.length, 1);
+    assert.equal(JSON.parse(output[0]).type, 'snapshot');
+    return output[0].replace(/"at":"[^"]+"/, '"at":"<timestamp>"');
+  }
+  assert.equal(await snapshot(['--format', 'json']), await snapshot([]));
 });
 
 test('watch reports appeared and removed runs independently across repositories', async () => {

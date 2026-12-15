@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { win32 as windowsPath } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { processIdentity } from './process-identity.mjs';
 
 export function signalProcessGroup(pid, signal, options = {}) {
   const { platform = process.platform, spawnImpl = spawn, onFailure } = /** @type {any} */ (options);
@@ -277,6 +279,7 @@ export async function runCommand(command, args = [], options = {}) {
     container,
     platform = process.platform,
     spawnImpl = spawn,
+    readProcessIdentity = processIdentity,
     resolveExecutable = resolveWindowsExecutable,
   } = /** @type {any} */ (options);
   return new Promise((resolve, reject) => {
@@ -289,6 +292,9 @@ export async function runCommand(command, args = [], options = {}) {
         temporary,
         `${JSON.stringify({
           pid,
+          // Keep an explicit null when the probe fails so readers can protect
+          // the live command without authorizing a signal to its PID or group.
+          ...(pid ? { processIdentity: readProcessIdentity(pid) } : {}),
           ...(platform !== 'win32' ? { processGroupId: pid } : {}),
           ...(container ? { container } : {}),
         })}\n`,
@@ -342,15 +348,18 @@ export async function runCommand(command, args = [], options = {}) {
       : null;
 
     const collect = (stream, name) => {
-      stream.on('data', (chunk) => {
-        const text = String(chunk);
+      const decoder = new StringDecoder('utf8');
+      const append = (text) => {
+        if (!text) return;
         if (name === 'stdout') stdout += text;
         else stderr += text;
         onOutput?.(text, name);
-      });
+      };
+      stream.on('data', (chunk) => append(decoder.write(chunk)));
+      return () => append(decoder.end());
     };
-    collect(child.stdout, 'stdout');
-    collect(child.stderr, 'stderr');
+    const flushStdout = collect(child.stdout, 'stdout');
+    const flushStderr = collect(child.stderr, 'stderr');
 
     const decorate = (error) => {
       if (timer) clearTimeout(timer);
@@ -365,6 +374,8 @@ export async function runCommand(command, args = [], options = {}) {
 
     child.on('error', (error) => reject(decorate(error)));
     child.on('close', (code, signal) => {
+      flushStdout();
+      flushStderr();
       if (timer) clearTimeout(timer);
       if (!container) clearActiveProcess(activeProcessPath);
       if (timedOut) {

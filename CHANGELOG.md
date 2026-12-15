@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+### Added
+
+- `aloop watch` accepts `--format compact` for condensed output
+- Agent guidance and usage skills for `aloop` and `aloop-eval`
+
+### Removed
+
+- `runOperationalCommand` is removed from the public `src/index.mjs` exports. Use `getRunStatus`, `listRunStatuses` or `listRuns`.
+
+### Fixed
+
+- The installer names its minimum supported Node.js version
+- Eval gate types accept command entries
+- Resolved ten tech-debt findings in `aloop`
+- On Windows, retry saving run state for up to about 1.3 s when another process, such as `aloop watch`, has `state.json` open, instead of failing the run with `EPERM`
+- On Windows, allow up to 20 s for the PowerShell process-identity probe and run it once per process, so a busy machine no longer fails a run with "this process identity is unavailable". A lock check whose probe fails now treats an owner whose PID still exists as alive, so another run cannot take over a live run's lock
+
 ## [0.14.4] - 2026-12-13
 
 ### Fixed

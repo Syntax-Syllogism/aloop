@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isMainEntrypoint } from '../src/entrypoint.mjs';
 import { readPackageVersion } from '../src/version.mjs';
+import { runAgentSetup, setupSummary, setupUsage } from '../src/agent-setup.mjs';
 import {
   cancelRun,
   cleanRuns,
@@ -20,6 +21,7 @@ import {
   watchRuns,
 } from '../src/operations.mjs';
 import { computeRunMetrics } from '../src/metrics.mjs';
+import { formatWatchEvent } from '../src/watch-format.mjs';
 import { runLoop } from '../src/pipeline.mjs';
 import {
   COMMAND_MANUALS,
@@ -82,6 +84,7 @@ const OPTION_BLOCKS = {
     '      --once              Exit after the first non-snapshot event',
     '      --timeout <duration> Exit with code 2 after an idle timeout (e.g. 10m)',
     '      --only status       Suppress phase-only and judge decision events',
+    '      --format <fmt>      Output format: json (default) or compact',
     '      --initial           Emit a snapshot of existing runs',
   ],
   init: [
@@ -147,10 +150,11 @@ const COMMAND_HELP = {
   doctor: { usage: 'doctor', summary: 'Check configuration and local tooling', optionGroups: ['doctor'] },
   watch: {
     usage: 'watch [names...]',
-    summary: 'Stream run status/phase/judge-decision changes as NDJSON',
+    summary: 'Stream run changes in NDJSON or compact format',
     optionGroups: ['config', 'watch'],
   },
   init: { usage: 'init', summary: 'Scaffold loop.config.mjs and .loop/prompts', optionGroups: ['init', 'json'] },
+  agents: { usage: 'agents install', summary: setupSummary, optionGroups: [] },
   help: {
     usage: 'help [command|guide]',
     summary: 'Show full command manuals and documentation guides',
@@ -194,6 +198,7 @@ export function parseLoopArgs(argv) {
       once: { type: 'boolean' },
       timeout: { type: 'string' },
       only: { type: 'string' },
+      format: { type: 'string' },
       initial: { type: 'boolean' },
       phases: { type: 'string' },
       'max-rounds': { type: 'string' },
@@ -227,11 +232,13 @@ export function parseLoopArgs(argv) {
   });
   if (values.help) return { command, help: true, explicitCommand };
   if (command === 'help') {
-    if (positionals.length > 1) throw new Error('help accepts at most one command or guide');
+    const helpTopic = positionals.join(' ');
+    if (positionals.length > 1 && helpTopic !== COMMAND_HELP.agents.usage)
+      throw new Error('help accepts at most one command or guide');
     if (values.all && values.guides) throw new Error('--all and --guides are mutually exclusive');
     if ((values.all || values.guides) && positionals.length)
       throw new Error('--all and --guides do not accept a topic');
-    return { command, helpTopic: positionals[0], helpAll: values.all, helpGuides: values.guides };
+    return { command, helpTopic: helpTopic || undefined, helpAll: values.all, helpGuides: values.guides };
   }
   const maxRounds = values['max-rounds'] ? Number(values['max-rounds']) : undefined;
   if (maxRounds !== undefined && (!Number.isInteger(maxRounds) || maxRounds < 1)) {
@@ -260,9 +267,10 @@ export function parseLoopArgs(argv) {
     values.once ||
     values.timeout !== undefined ||
     values.only !== undefined ||
+    values.format !== undefined ||
     values.initial;
   if (command !== 'watch' && watchOptionsUsed) {
-    throw new Error('--repo, --interval, --once, --timeout, --only, and --initial are only valid with watch');
+    throw new Error('--repo, --interval, --once, --timeout, --only, --format, and --initial are only valid with watch');
   }
   const intervalSeconds = values.interval === undefined ? undefined : Number(values.interval);
   if (intervalSeconds !== undefined && (!Number.isFinite(intervalSeconds) || intervalSeconds < 1)) {
@@ -271,6 +279,9 @@ export function parseLoopArgs(argv) {
   const timeoutMs = values.timeout === undefined ? undefined : parseDuration(values.timeout);
   if (values.only !== undefined && values.only !== 'status') {
     throw new Error('--only must be status');
+  }
+  if (values.format !== undefined && values.format !== 'json' && values.format !== 'compact') {
+    throw new Error('--format must be json or compact');
   }
   const [runName] = positionals;
   if (
@@ -334,6 +345,7 @@ export function parseLoopArgs(argv) {
     once: values.once,
     timeoutMs,
     only: values.only,
+    format: values.format,
     initial: values.initial,
   };
 }
@@ -343,6 +355,7 @@ function renderOptions(blocks) {
 }
 
 export function commandUsage(command) {
+  if (command === 'agents' || command === COMMAND_HELP.agents.usage) return setupUsage('aloop');
   const help = COMMAND_HELP[command];
   if (!help) throw new Error(`Unknown command: ${command}`);
   return [
@@ -415,7 +428,10 @@ async function runHelp(args, { output = console.log, error = console.error } = {
   const lines = [];
   if (showCommands) {
     lines.push('Commands:');
-    for (const [name, { summary }] of Object.entries(COMMAND_HELP)) lines.push(`  ${name.padEnd(12)}${summary}`);
+    for (const [name, { usage: command, summary }] of Object.entries(COMMAND_HELP)) {
+      const label = name === 'agents' ? command : name;
+      lines.push(`  ${label.padEnd(16)}${summary}`);
+    }
   }
   if (showGuides) {
     if (lines.length) lines.push('');
@@ -426,9 +442,9 @@ async function runHelp(args, { output = console.log, error = console.error } = {
   return 0;
 }
 
-function writeWatchLine(output, event) {
+function writeWatchLine(output, event, format = JSON.stringify) {
   return new Promise((resolveWrite, rejectWrite) => {
-    const line = `${JSON.stringify(event)}\n`;
+    const line = `${format(event)}\n`;
     try {
       output.write(line, (error) => (error ? rejectWrite(error) : resolveWrite()));
       if (output.write.length < 2) resolveWrite();
@@ -463,6 +479,8 @@ export async function watchCommand(args, { cwd = process.cwd(), output = process
   const timeoutMs = args.timeoutMs;
   let lastEventAt = Date.now();
   const repos = args.repo?.length ? args.repo.map((repo) => resolve(cwd, repo)) : [resolve(cwd)];
+  const format =
+    args.format === 'compact' ? (event) => formatWatchEvent(event, { showRepo: repos.length > 1 }) : undefined;
   const iterator = watchRuns({
     repos,
     configPath: args.config ? resolve(cwd, args.config) : undefined,
@@ -492,7 +510,11 @@ export async function watchCommand(args, { cwd = process.cwd(), output = process
       if (timeoutWon) {
         controller.abort();
         await iterator.return();
-        await writeWatchLine(output, { type: 'timeout', at: now().toISOString(), idleMs: Date.now() - lastEventAt });
+        await writeWatchLine(
+          output,
+          { type: 'timeout', at: now().toISOString(), idleMs: Date.now() - lastEventAt },
+          format,
+        );
         return 2;
       }
       if (result.done) return 0;
@@ -508,7 +530,7 @@ export async function watchCommand(args, { cwd = process.cwd(), output = process
         continue;
       }
       try {
-        await writeWatchLine(output, event);
+        await writeWatchLine(output, event, format);
       } catch (error) {
         if (error.code === 'EPIPE') return 0;
         throw error;
@@ -758,6 +780,8 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
       for (const detail of result.details) {
         const notes = [];
         if (detail.worktree === 'retained') notes.push('run retained because another run uses its worktree');
+        if (detail.worktree === 'skipped (locked)') notes.push('skipped because the run is locked');
+        if (detail.worktree === 'skipped (changed)') notes.push('skipped because the run changed after listing');
         if (detail.worktree === 'missing') notes.push('worktree already gone');
         if (detail.worktree === 'unregistered-dir') notes.push('unregistered directory kept');
         if (detail.branch === 'deleted') notes.push('branch deleted');
@@ -810,9 +834,13 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
   throw new Error(`Unknown command: ${args.command}`);
 }
 
-if (isMainEntrypoint(import.meta.url)) {
+async function main(argv) {
+  if (argv[0] === 'agents') {
+    process.exitCode = await runAgentSetup('aloop', argv.slice(1));
+    return;
+  }
   try {
-    const args = parseLoopArgs(process.argv.slice(2));
+    const args = parseLoopArgs(argv);
     if (args.help) {
       console.log(args.explicitCommand ? commandUsage(args.command) : usage());
     } else if (args.version) {
@@ -847,3 +875,5 @@ if (isMainEntrypoint(import.meta.url)) {
     process.exitCode = 1;
   }
 }
+
+if (isMainEntrypoint(import.meta.url)) await main(process.argv.slice(2));

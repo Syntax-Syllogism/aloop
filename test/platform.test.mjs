@@ -12,8 +12,9 @@ import {
   WindowsCmdShimArgumentError,
 } from '../src/command.mjs';
 import { openTerminalInput } from '../src/reporter.mjs';
+import { renameReplacing } from '../src/state.mjs';
 import { samePath } from '../src/worktree.mjs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 function fakeChild(pid = 1234) {
@@ -284,6 +285,25 @@ test(
   },
 );
 
+test('runCommand decodes split UTF-8 independently for stdout and stderr', async () => {
+  const child = fakeChild();
+  const chunks = { stdout: [], stderr: [] };
+  const result = runCommand('fixture', [], {
+    spawnImpl: () => child,
+    onOutput: (text, stream) => chunks[stream].push(text),
+  });
+  const euro = Buffer.from('€');
+  const snow = Buffer.from('雪');
+  child.stdout.write(euro.subarray(0, 2));
+  child.stderr.write(snow.subarray(0, 1));
+  child.stdout.write(euro.subarray(2));
+  child.stderr.write(snow.subarray(1));
+  child.stderr.write(euro.subarray(0, 1));
+  child.emit('close', 0);
+  assert.deepEqual(await result, { stdout: '€', stderr: '雪�', code: 0 });
+  assert.deepEqual(chunks, { stdout: ['€'], stderr: ['雪', '�'] });
+});
+
 test('Windows command timeouts terminate the whole process tree with taskkill', async () => {
   const child = fakeChild(4321);
   /** @type {any} */
@@ -489,3 +509,53 @@ test(
     assert.deepEqual(JSON.parse(stdout), args);
   },
 );
+
+test('renameReplacing waits for a reader to release the target on Windows', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'aloop-rename-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const target = join(dir, 'state.json');
+  await writeFile(target, 'old');
+  await writeFile(`${target}.tmp`, 'new');
+  // An open handle is what `aloop watch` holds while it reads state.json; on
+  // Windows it makes a plain rename onto the file fail with EPERM.
+  const reader = await open(target, 'r');
+  const released = new Promise((resolveRelease) => setTimeout(resolveRelease, 60)).then(() => reader.close());
+  await renameReplacing(`${target}.tmp`, target);
+  await released;
+  assert.equal(await readFile(target, 'utf8'), 'new');
+});
+
+test(
+  'renameReplacing gives up after its retries while the target stays open',
+  { skip: process.platform !== 'win32' && 'POSIX renames replace open files' },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'aloop-rename-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const target = join(dir, 'state.json');
+    await writeFile(target, 'old');
+    await writeFile(`${target}.tmp`, 'new');
+    const reader = await open(target, 'r');
+    try {
+      await assert.rejects(renameReplacing(`${target}.tmp`, target, { delays: [1, 1] }), { code: 'EPERM' });
+    } finally {
+      await reader.close();
+    }
+    assert.equal(await readFile(target, 'utf8'), 'old');
+  },
+);
+
+test('renameReplacing does not retry errors other than a held Windows target', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aloop-rename-'));
+  try {
+    const started = Date.now();
+    // A long delay proves the ENOENT path never waits; win32 is forced so the
+    // retry branch is reachable on every platform.
+    await assert.rejects(
+      renameReplacing(join(dir, 'missing.tmp'), join(dir, 'state.json'), { platform: 'win32', delays: [5_000] }),
+      { code: 'ENOENT' },
+    );
+    assert.ok(Date.now() - started < 2_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

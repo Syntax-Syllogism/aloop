@@ -1,0 +1,27 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "resume-after-kill",
+  "startedAt": "2026-12-14T16:52:54.113Z",
+  "finishedAt": "2026-12-14T16:52:56.462Z",
+  "commit": "bc21a96e9ec8477a905ab07230fec2b3f08040ec",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "CLI killed during implementation",
+      "outcome": "passed"
+    },
+    {
+      "name": "Implementation commit survives interruption",
+      "outcome": "passed"
+    },
+    {
+      "name": "Resume completes the same run",
+      "outcome": "passed"
+    },
+    {
+      "name": "No duplicate implementation",
+      "outcome": "passed"
+    }
+  ]
+}

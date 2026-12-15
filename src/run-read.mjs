@@ -7,7 +7,6 @@ import { GitFacade } from './git.mjs';
 import { describeJudgeEntry, judgeOutcome } from './judge.mjs';
 import { hashConfig, hashText } from './manifest.mjs';
 import { computeAggregateMetrics, computeRunMetrics, readRunManifests } from './metrics.mjs';
-import { formatNetworkStatus, formatUsageLimitStatus } from './network.mjs';
 import { operationalContext, pathExists } from './operational-context.mjs';
 import { interpolate, withOperatorNote } from './prompts.mjs';
 import { formatEngineFailure } from './failure.mjs';
@@ -66,14 +65,6 @@ export async function getRunStatus(runsDir, name) {
   };
 }
 
-function inspectRunMetrics(info) {
-  return {
-    ...getRunStatusFields(info),
-    phases: info.manifest.phases ?? [],
-    metrics: info.metrics,
-  };
-}
-
 function getRunStatusFields(info) {
   return {
     name: info.name,
@@ -107,108 +98,6 @@ export async function listRunStatuses(runsDir, { includeMetrics = false } = {}) 
 export async function getAggregateMetrics(runsDir) {
   const manifests = await readRunManifests(runsDir);
   return computeAggregateMetrics(manifests.map(({ manifest }) => manifest));
-}
-
-function formatValue(value) {
-  return value === null || value === undefined ? '?' : String(value);
-}
-
-function printJson(value) {
-  console.log(JSON.stringify(value, null, 2));
-}
-
-function printRunTable(runs, includeMetrics) {
-  if (!runs.length) {
-    console.log('No runs found.');
-    return;
-  }
-  console.log('NAME  STATUS  PHASE  BRANCH');
-  for (const run of runs) {
-    const metrics = includeMetrics
-      ? `  duration=${run.metrics.total.durationMs}ms tokens=${formatValue(run.metrics.total.tokens)} cost=${formatValue(run.metrics.total.cost)}`
-      : '';
-    console.log(`${run.name}  ${run.status}  ${run.phase ?? '-'}  ${run.branch ?? '-'}${metrics}`);
-  }
-}
-
-function printStatus(status) {
-  console.log(`${status.name}: ${status.status}`);
-  console.log(`phase: ${status.phase ?? '-'}`);
-  console.log(`started: ${status.phaseStartedAt ?? '-'}`);
-  console.log(`branch: ${status.branch ?? '-'}`);
-  printNetwork(status.network);
-  printUsageLimit(status.usageLimit);
-  console.log(`duration: ${status.metrics.total.durationMs}ms`);
-  console.log(`tokens: ${formatValue(status.metrics.total.tokens)}`);
-  console.log(`cost: ${formatValue(status.metrics.total.cost)}`);
-  console.log(`reviewer catch rate: ${formatValue(status.metrics.reviewer.catchRate)}`);
-}
-
-function printNetwork(network) {
-  if (network) console.log(`network : ${formatNetworkStatus(network)}`);
-}
-
-function printUsageLimit(limit) {
-  if (limit) console.log(`usage    : ${formatUsageLimitStatus(limit)}`);
-}
-
-function printAggregate(metrics) {
-  console.log(`${metrics.runs} run${metrics.runs === 1 ? '' : 's'}`);
-  console.log(`duration: ${metrics.total.durationMs}ms`);
-  console.log(`tokens: ${formatValue(metrics.total.tokens)}`);
-  console.log(`cost: ${formatValue(metrics.total.cost)}`);
-  console.log(`convergence: ${formatValue(metrics.convergence.convergenceRate)}`);
-  console.log(`reviewer catch rate: ${formatValue(metrics.reviewer.catchRate)}`);
-}
-
-function printInspection(result) {
-  console.log(`${result.name}: ${result.status}`);
-  printNetwork(result.network);
-  printUsageLimit(result.usageLimit);
-  for (const phase of result.phases) {
-    console.log(`  ${phase.phase}  ${phase.status}  ${phase.durationMs ?? '?'}ms`);
-  }
-  printAggregate({
-    runs: 1,
-    total: result.metrics.total,
-    convergence: result.metrics.convergence.roundsToConverge === null ? { convergenceRate: 0 } : { convergenceRate: 1 },
-    reviewer: result.metrics.reviewer,
-  });
-}
-
-// Metrics-focused command dispatch used by the aggregate `metrics` reporting
-// and retained for programmatic callers. The operator CLI (bin/loop.mjs) owns
-// the run/list/status/inspect/cancel/clean/doctor surface.
-/** @deprecated Use the individual run operations. */
-export async function runOperationalCommand(args) {
-  const { runsDir } = await resolveRunsDir(args.cwd ?? process.cwd(), args.config);
-  if (args.command === 'status') {
-    if (!args.name) throw new Error('status requires a run name.');
-    const result = await getRunStatus(runsDir, args.name);
-    if (args.json) printJson(result);
-    else printStatus(result);
-    return result;
-  }
-  if (args.command === 'inspect') {
-    if (!args.name) throw new Error('inspect requires a run name.');
-    const result = inspectRunMetrics(runInfo(await requireRun(runsDir, args.name)));
-    if (args.json) printJson(result);
-    else printInspection(result);
-    return result;
-  }
-  if (args.command === 'list') {
-    const result = await listRunStatuses(runsDir, { includeMetrics: args.metrics });
-    if (args.json) printJson(result);
-    else printRunTable(result, args.metrics);
-    return result;
-  }
-  if (args.command === 'metrics') {
-    const result = await getAggregateMetrics(runsDir);
-    if (args.json) printJson(result);
-    else printAggregate(result);
-    return result;
-  }
-  throw new Error(`Unknown command "${args.command}".`);
 }
 
 // --- Operational command API (cwd/config based, lock aware) ----------------
@@ -344,12 +233,13 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
   };
 }
 
-export async function readRun(runsDir, slug) {
+/** @param {string} runsDir @param {string} slug @param {{ignoreOwnerToken?: string}} [options] */
+export async function readRun(runsDir, slug, { ignoreOwnerToken = undefined } = {}) {
   const runDir = join(runsDir, slug);
   const state = await readJson(join(runDir, 'state.json'), { optional: true });
   if (!state) return null;
   const manifest = (await readJson(join(runDir, 'manifest.json'), { optional: true })) ?? { phases: [] };
-  const lock = await readLock(runDir);
+  const lock = await readLock(runDir, { ignoreOwnerToken });
   return {
     summary: summarizeRun(slug, runDir, state, manifest, lock),
     state,

@@ -68,6 +68,7 @@ export const COMMAND_MANUALS = {
       ['run-state', 'Artefacts'],
     ],
   },
+  'agents install': { sections: [['loop', 'Installing project agent guidance']] },
   help: { sections: [['loop', 'Usage']] },
 };
 

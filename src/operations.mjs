@@ -10,6 +10,5 @@ export {
   listRuns,
   replayRun,
   resolveRunsDir,
-  runOperationalCommand,
   watchRuns,
 } from './run-read.mjs';

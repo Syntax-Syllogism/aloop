@@ -8,8 +8,11 @@ import { join } from 'node:path';
 import { assertConfiguredRuntime, removeHermeticContainer } from './hermetic.mjs';
 import { isActiveProcessAlive, isProcessAlive, readActiveProcess, readLockOwner } from './run-lock.mjs';
 import { MANIFEST_VERSION, Manifest } from './manifest.mjs';
+import { processIdentity } from './process-identity.mjs';
 
 export const STATE_SCHEMA_VERSION = 1;
+
+export class RunLockedError extends Error {}
 
 function newRunId() {
   return `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
@@ -50,10 +53,34 @@ function validateSchema(data, source) {
   return version === 0 ? { ...data, schemaVersion: STATE_SCHEMA_VERSION } : data;
 }
 
+/** @type {string | undefined} */
+let ownProcessIdentity;
+
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 160, 320, 640];
+
+// Windows refuses to rename over a file another process has open (EPERM,
+// sometimes EACCES or EBUSY), which happens when `aloop watch`, `status` or an
+// editor reads state.json while the runner saves it. Those readers hold the
+// file briefly, so retry with backoff (about 1.3 s in total) before failing.
+// POSIX renames replace an open file atomically, so this never retries there.
+/** @param {string} from @param {string} to */
+export async function renameReplacing(from, to, { platform = process.platform, delays = RENAME_RETRY_DELAYS_MS } = {}) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      if (platform !== 'win32' || !RENAME_RETRY_CODES.has(error.code) || attempt >= delays.length) throw error;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, delays[attempt]));
+    }
+  }
+}
+
 async function atomicWrite(path, contents) {
   const tempPath = `${path}.tmp`;
   await writeFile(tempPath, contents, 'utf8');
-  await rename(tempPath, path);
+  await renameReplacing(tempPath, path);
 }
 
 async function publishLock(lockPath, lockToken, contents) {
@@ -176,9 +203,20 @@ export class RunState {
     }
   }
 
-  static async acquireLock(dir, runId, runtimes = new Set(['docker', 'podman'])) {
+  static async acquireLock(dir, runId, runtimes = new Set(['docker', 'podman']), { recover = true } = {}) {
     const path = join(dir, 'lock');
-    const lockToken = { pid: process.pid, startedAt: new Date().toISOString(), runId, token: randomUUID() };
+    // This process's identity never changes, so probe it once. On Windows each
+    // probe is a PowerShell launch that can take seconds on a busy machine.
+    ownProcessIdentity ??= processIdentity(process.pid) ?? undefined;
+    const identity = ownProcessIdentity ?? null;
+    if (identity === null) throw new Error('Cannot acquire the run lock because this process identity is unavailable.');
+    const lockToken = {
+      pid: process.pid,
+      processIdentity: identity,
+      startedAt: new Date().toISOString(),
+      runId,
+      token: randomUUID(),
+    };
     const contents = `${JSON.stringify(lockToken, null, 2)}\n`;
     let retryPermissionError = process.platform === 'win32';
     while (true) {
@@ -224,15 +262,15 @@ export class RunState {
         }
         continue;
       }
-      if (isProcessAlive(existing.pid)) {
-        throw new Error(
+      if (isProcessAlive(existing.pid, existing.processIdentity, { probeFailureMeansAlive: true })) {
+        throw new RunLockedError(
           `Run already active for "${dir}" (pid ${existing.pid}); wait for it to finish or remove a stale lock after confirming the process is gone.`,
         );
       }
 
       const activeProcess = await readActiveProcess(dir);
       if (!activeProcess?.container && isActiveProcessAlive(activeProcess)) {
-        throw new Error(
+        throw new RunLockedError(
           `Run still has an active command for "${dir}" (pid ${activeProcess.pid}); wait for it to finish before resuming.`,
         );
       }
@@ -244,7 +282,7 @@ export class RunState {
       await rm(existing.path, { force: true });
     }
     try {
-      await RunState.recoverCommand(dir, runtimes);
+      if (recover) await RunState.recoverCommand(dir, runtimes);
       return lockToken;
     } catch (error) {
       if (!(await readActiveProcess(dir))?.container) await RunState.releaseLock(dir, lockToken);

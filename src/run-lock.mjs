@@ -1,14 +1,56 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { processIdentity } from './process-identity.mjs';
 
-export function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+let warnedLegacyIdentity = false;
+
+function warnLegacyIdentity() {
+  if (warnedLegacyIdentity) return;
+  warnedLegacyIdentity = true;
+  console.warn('Warning: A saved run process has no recorded identity. Using legacy PID-only liveness checks.');
+}
+
+/** @param {string | null | undefined} identity */
+export function hasUnverifiedProcessIdentity(identity) {
+  // Pre-microsecond Darwin records cannot safely identify a process for signaling.
+  return (
+    identity === null ||
+    (process.platform === 'darwin' && typeof identity === 'string' && identity.startsWith('darwin:'))
+  );
+}
+
+function pidExists(pid) {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
     return error.code === 'EPERM';
   }
+}
+
+/**
+ * @param {number | undefined} pid
+ * @param {string | null} [recordedIdentity]
+ * @param {{ probe?: (pid: number) => string | null, probeFailureMeansAlive?: boolean }} [options]
+ *   `probeFailureMeansAlive` is for lock checks: a timed-out PowerShell probe on a
+ *   busy Windows host must not hand a live run's lock to another run. Never set
+ *   it before signaling a process, where a reused PID must not be targeted.
+ */
+export function isProcessAlive(
+  pid,
+  recordedIdentity,
+  { probe = processIdentity, probeFailureMeansAlive = false } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (recordedIdentity !== undefined && !hasUnverifiedProcessIdentity(recordedIdentity)) {
+    if (typeof recordedIdentity !== 'string') return false;
+    const current = probe(pid);
+    // No identity means the process exited or the probe failed.
+    if (current === null) return probeFailureMeansAlive && pidExists(pid);
+    return current === recordedIdentity;
+  }
+  if (recordedIdentity === undefined) warnLegacyIdentity();
+  return pidExists(pid);
 }
 
 function isProcessGroupAlive(groupId) {
@@ -23,7 +65,15 @@ function isProcessGroupAlive(groupId) {
 }
 
 export function isActiveProcessAlive(activeProcess) {
-  return isProcessGroupAlive(activeProcess?.processGroupId) || isProcessAlive(activeProcess?.pid);
+  const identity = activeProcess?.processIdentity;
+  if (
+    (identity === undefined || hasUnverifiedProcessIdentity(identity)) &&
+    isProcessGroupAlive(activeProcess?.processGroupId)
+  ) {
+    if (identity === undefined) warnLegacyIdentity();
+    return true;
+  }
+  return isProcessAlive(activeProcess?.pid, identity);
 }
 
 export async function readActiveProcess(dir) {
@@ -71,7 +121,8 @@ export async function readLockOwner(lockPath) {
   }
 }
 
-export async function readLock(runDir) {
+/** @param {string} runDir @param {{ignoreOwnerToken?: string}} [options] */
+export async function readLock(runDir, { ignoreOwnerToken = undefined } = {}) {
   const lockDir = join(runDir, 'lock');
   const activeProcess = await readActiveProcess(runDir);
   let owner;
@@ -83,7 +134,9 @@ export async function readLock(runDir) {
   }
   return {
     present: true,
-    active: isProcessAlive(owner?.pid) || isActiveProcessAlive(activeProcess),
+    active:
+      (owner?.token !== ignoreOwnerToken && isProcessAlive(owner?.pid, owner?.processIdentity)) ||
+      isActiveProcessAlive(activeProcess),
     owner,
     activeProcess,
   };

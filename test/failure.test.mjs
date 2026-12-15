@@ -1,3 +1,4 @@
+import './fast-process-identity.mjs';
 import { stubCommand } from './stub-command.mjs';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

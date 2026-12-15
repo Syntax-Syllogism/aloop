@@ -1,5 +1,5 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, win32 } from 'node:path';
 
 const outcomes = /** @type {const} */ (['passed', 'skipped', 'blocked', 'failed']);
@@ -262,14 +262,13 @@ async function protectWorktree(git, dir, approvedSha, branch) {
   return { paths, outside };
 }
 
-async function captureEvidencePatch(git, worktree, dir, approvedSha, paths, name, warn) {
-  if (!paths.length) return '';
+async function captureEvidencePatch(git, worktree, dir, approvedSha, paths, name, warn, patch) {
   let size = 0;
   for (const path of paths) size += (await readStat(join(worktree, path)))?.size ?? 0;
   if (size > 1024 * 1024) warn(`evidence for ${name} exceeds 1 MiB in ${dir}`);
   const spec = pathspec(dir);
   await git.run(['add', '-A', '--', spec]);
-  const { stdout } = await git.run([
+  await git.run([
     'diff',
     '--cached',
     '--binary',
@@ -277,12 +276,13 @@ async function captureEvidencePatch(git, worktree, dir, approvedSha, paths, name
     '--no-ext-diff',
     '--no-textconv',
     '--no-renames',
+    `--output=${patch}`,
     approvedSha,
     '--',
     spec,
   ]);
   await cleanupEvidenceDirectory(git, dir, approvedSha);
-  return stdout;
+  return (await lstat(patch)).size > 0;
 }
 
 /** Execute the approved plan using injected process and recording operations. */
@@ -307,6 +307,7 @@ export async function executeEvidence({
   const scopeError = (paths) =>
     `evidence commit touched files outside ${dir ?? 'the run output directory'}: ${paths.join(', ')}`;
   const patches = [];
+  let patchDir;
   try {
     await assertOutputDirectory(runDir, ['evidence']);
     if (dir) {
@@ -354,13 +355,14 @@ export async function executeEvidence({
       );
       receipts.push(receipt);
       await onReceipt(receipt);
-      if (dir) {
-        const patch = await captureEvidencePatch(git, worktree, dir, approvedSha, paths, name, warn);
-        if (patch) patches.push(patch);
+      if (dir && paths.length) {
+        patchDir ??= await mkdtemp(join(tmpdir(), 'aloop-evidence-patches-'));
+        const patch = join(patchDir, `${patches.length}.patch`);
+        if (await captureEvidencePatch(git, worktree, dir, approvedSha, paths, name, warn, patch)) patches.push(patch);
       }
     }
     if (patches.length) {
-      for (const patch of patches) await git.run(['apply', '--index', '--binary', '-'], { input: patch });
+      for (const patch of patches) await git.run(['apply', '--index', '--binary', patch]);
       const shortSha = await git.output(['rev-parse', '--short', approvedSha]);
       await git.run([
         'commit',
@@ -389,6 +391,8 @@ export async function executeEvidence({
       }
     }
     result.reason = `evidence execution failed: ${error.message.split('\n')[0]}`;
+  } finally {
+    if (patchDir) await rm(patchDir, { recursive: true, force: true });
   }
   return result;
 }

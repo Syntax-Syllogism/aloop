@@ -171,7 +171,6 @@ export async function doctor(options = {}) {
     }
     const agents = new Map();
     for (const phase of agentPhases(context.config)) {
-      if (phase.kind !== 'agent') continue;
       const agent = resolvePhaseAgent(context.config, phase);
       agents.set(agent.name, agent);
     }

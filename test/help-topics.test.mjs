@@ -31,6 +31,7 @@ const commands = [
   'doctor',
   'watch',
   'init',
+  'agents install',
   'run',
   'help',
 ];
@@ -71,6 +72,7 @@ test('guide links become terminal help references with section names', () => {
 test('aloop help lists topics and renders guides and command manuals', async () => {
   const { stdout: list } = await exec(process.execPath, [cli, 'help'], { cwd: process.cwd() });
   assert.match(list, /Commands:/);
+  assert.match(list, /^  agents install\s+/m);
   assert.match(list, /Guides:/);
   const { stdout: guides } = await exec(process.execPath, [cli, 'help', '-g'], { cwd: process.cwd() });
   assert.match(guides, /judge\s+Optional decision model/);
@@ -79,6 +81,14 @@ test('aloop help lists topics and renders guides and command manuals', async () 
   assert.doesNotMatch(guide, /^---$/m);
   const { stdout: run } = await exec(process.execPath, [cli, 'help', 'run'], { cwd: process.cwd() });
   assert.match(run, /## Resuming/);
+  const { stdout: watch } = await exec(process.execPath, [cli, 'help', 'watch'], { cwd: process.cwd() });
+  assert.match(watch, /--format <fmt>.*json \(default\) or compact/);
+  assert.match(watch, /NDJSON is the default and the stable interface for scripts/);
+  const { stdout: agents } = await exec(process.execPath, [cli, 'help', 'agents'], { cwd: process.cwd() });
+  assert.match(agents, /^# Named agents/m);
+  const { stdout: setup } = await exec(process.execPath, [cli, 'help', 'agents', 'install'], { cwd: process.cwd() });
+  assert.match(setup, /^Usage: aloop agents install/);
+  assert.match(setup, /## Installing project agent guidance/);
   const { stdout: self } = await exec(process.execPath, [cli, 'help', 'help'], { cwd: process.cwd() });
   assert.match(self, /^Usage: aloop help/m);
   assert.doesNotMatch(self, /Guides:/);
@@ -112,6 +122,8 @@ test('npm package includes Markdown guides without docs-site output', async (t) 
   const [pack] = JSON.parse(stdout);
   const paths = pack.files.map(({ path }) => path);
   assert.ok(paths.includes('docs/loop.md'));
+  assert.ok(paths.includes('skills/aloop-usage/SKILL.md'));
+  assert.ok(paths.includes('skills/aloop-eval-usage/SKILL.md'));
   assert.equal(
     paths.some((path) => path.startsWith('docs-site/')),
     false,

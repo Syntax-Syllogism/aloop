@@ -3,8 +3,8 @@
 # Runs deterministic checks on every pull request to master (and on demand).
 # Push-to-master runs were dropped to save Actions minutes: squash merges
 # only land commits that already passed on the PR.
-# Documentation-only changes skip CI, and a new push to a pull request cancels
-# its superseded run. Windows coverage comes from the windows-native job, which
+# A new push to a pull request cancels its superseded run.
+# Windows coverage comes from the windows-native job, which
 # runs the full suite and the e2e scenarios without a POSIX shell.
 
 name: CI
@@ -12,7 +12,6 @@ name: CI
 on:
   pull_request:
     branches: ['master']
-    paths-ignore: ['**/*.md', 'docs/**']
   workflow_dispatch:
 
 concurrency:
@@ -21,13 +20,15 @@ concurrency:
 
 jobs:
   choose-runner:
-    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@workflows/v1
-    secrets: inherit
+    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@3c1bca650526784ca0c938acd132c75cc89bdeb5 # workflows/v2
+    secrets:
+      RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
 
   ci:
     name: CI Checks
     needs: choose-runner
-    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    if: '!cancelled()'
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 20
 
     steps:
@@ -146,7 +147,8 @@ jobs:
   public-tree:
     name: Public release tree
     needs: choose-runner
-    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    if: '!cancelled()'
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
@@ -155,7 +157,8 @@ jobs:
   hermetic-linux:
     name: Linux hermetic runtime
     needs: choose-runner
-    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    if: '!cancelled()'
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 20
     env:
       ALOOP_HERMETIC_RUNTIME: docker

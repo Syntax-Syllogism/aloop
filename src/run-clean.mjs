@@ -1,13 +1,25 @@
-import { realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { GitFacade } from './git.mjs';
 import { operationalContext } from './operational-context.mjs';
 import { resolveBackend } from './publish.mjs';
-import { listRunsIn } from './run-read.mjs';
+import { listRunsIn, readRun } from './run-read.mjs';
+import { RunLockedError, RunState } from './state.mjs';
 
 function ageTimestamp(run) {
   return Date.parse(run.updatedAt ?? run.startedAt ?? '') || 0;
+}
+
+async function removeRunDirectory(runsDir, runDir) {
+  // Keep the lock in place until the original directory is detached. A
+  // recursive delete can remove the lock before it finishes removing state.
+  const trash = await mkdtemp(join(runsDir, '.clean-'));
+  try {
+    await rename(runDir, join(trash, 'run'));
+  } finally {
+    await rm(trash, { recursive: true, force: true });
+  }
 }
 
 async function cleanWorktreePath(path) {
@@ -137,54 +149,93 @@ export async function cleanRuns(options = {}) {
       }
     }
 
-    const outcomes = [];
-    for (const run of candidates) {
-      try {
-        if (run.worktreeCreated && run.worktree && retainedPaths.has((await cleanWorktreePath(run.worktree)).path)) {
-          details.push({ name: run.name, worktree: 'retained', branch: 'skipped' });
+    const locks = new Map();
+    const eligible = [];
+    try {
+      for (const run of candidates) {
+        let current;
+        let skip;
+        try {
+          const token = await RunState.acquireLock(run.runDir, run.runId, undefined, { recover: false });
+          locks.set(run.runDir, token);
+          current = await readRun(context.runsDir, run.slug, { ignoreOwnerToken: token.token });
+          if (current?.lock.active || current?.lock.activeProcess?.container) {
+            skip = 'skipped (locked)';
+          } else if (
+            current?.summary.status !== 'completed' ||
+            current.summary.runId !== run.runId ||
+            ageTimestamp(current.summary) > cutoff
+          ) {
+            skip = 'skipped (changed)';
+          }
+        } catch (error) {
+          if (error instanceof RunLockedError) skip = 'skipped (locked)';
+          else if (error.code === 'ENOENT') skip = 'skipped (changed)';
+          else {
+            errors.push({ name: run.name, error: error.message, code: 'error' });
+            skip = 'skipped';
+          }
+        }
+        if (skip) {
+          const path = current?.summary.worktree ?? run.worktree;
+          if (path) retainedPaths.add((await cleanWorktreePath(path)).path);
+          details.push({ name: run.name, worktree: skip, branch: 'skipped' });
+        } else {
+          eligible.push(current.summary);
+        }
+      }
+
+      const outcomes = [];
+      for (const run of eligible) {
+        try {
+          if (run.worktreeCreated && run.worktree && retainedPaths.has((await cleanWorktreePath(run.worktree)).path)) {
+            details.push({ name: run.name, worktree: 'retained', branch: 'skipped' });
+            continue;
+          }
+          outcomes.push({ run, worktree: await cleanWorktree(run, context, registered, protectedPaths, force) });
+        } catch (error) {
+          outcomes.push({ run, error });
+        }
+      }
+
+      let pruneError;
+      const needsPrune = (worktree) => worktree === 'missing' || worktree === 'unregistered-dir';
+      if (outcomes.some(({ worktree }) => needsPrune(worktree))) {
+        try {
+          await context.rootGit.pruneWorktrees();
+        } catch (error) {
+          pruneError = error;
+        }
+      }
+
+      const removeBranch = cleanBranchRemover(context, onWarning);
+      for (const { run, worktree, error: worktreeError } of outcomes) {
+        try {
+          if (worktreeError) throw worktreeError;
+          if (pruneError && needsPrune(worktree)) throw pruneError;
+          await removeRunDirectory(context.runsDir, run.runDir);
+        } catch (error) {
+          const code = error.code === 'dirty-worktree' ? error.code : 'error';
+          errors.push({ name: run.name, error: error.message, code });
           continue;
         }
-        outcomes.push({ run, worktree: await cleanWorktree(run, context, registered, protectedPaths, force) });
-      } catch (error) {
-        outcomes.push({ run, error });
-      }
-    }
-
-    let pruneError;
-    const needsPrune = (worktree) => worktree === 'missing' || worktree === 'unregistered-dir';
-    if (outcomes.some(({ worktree }) => needsPrune(worktree))) {
-      try {
-        await context.rootGit.pruneWorktrees();
-      } catch (error) {
-        pruneError = error;
-      }
-    }
-
-    const removeBranch = cleanBranchRemover(context, onWarning);
-    for (const { run, worktree, error: worktreeError } of outcomes) {
-      try {
-        if (worktreeError) throw worktreeError;
-        if (pruneError && needsPrune(worktree)) throw pruneError;
-        await rm(run.runDir, { recursive: true, force: true });
-      } catch (error) {
-        const code = error.code === 'dirty-worktree' ? error.code : 'error';
-        errors.push({ name: run.name, error: error.message, code });
-        continue;
-      }
-      removed.push(run.name);
-      const detail = { name: run.name, worktree, branch: 'skipped' };
-      details.push(detail);
-      if (branches) {
-        try {
-          Object.assign(detail, await removeBranch(run));
-        } catch (error) {
-          errors.push({
-            name: run.name,
-            error: `Run removed, but branch cleanup failed: ${error.message}`,
-            code: 'error',
-          });
+        removed.push(run.name);
+        const detail = { name: run.name, worktree, branch: 'skipped' };
+        details.push(detail);
+        if (branches) {
+          try {
+            Object.assign(detail, await removeBranch(run));
+          } catch (error) {
+            errors.push({
+              name: run.name,
+              error: `Run removed, but branch cleanup failed: ${error.message}`,
+              code: 'error',
+            });
+          }
         }
       }
+    } finally {
+      await Promise.all([...locks].map(([runDir, token]) => RunState.releaseLock(runDir, token)));
     }
   }
 

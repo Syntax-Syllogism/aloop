@@ -1,0 +1,31 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "happy-path",
+  "startedAt": "2026-12-14T16:12:44.100Z",
+  "finishedAt": "2026-12-14T16:12:49.489Z",
+  "commit": "91470364f869b15aa6810f5673594aac671759aa",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "CLI exits successfully",
+      "outcome": "passed"
+    },
+    {
+      "name": "Run completes",
+      "outcome": "passed"
+    },
+    {
+      "name": "Remote HEAD matches approval",
+      "outcome": "passed"
+    },
+    {
+      "name": "One PR is created",
+      "outcome": "passed"
+    },
+    {
+      "name": "Gate passed at the approved SHA",
+      "outcome": "passed"
+    }
+  ]
+}

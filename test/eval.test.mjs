@@ -1,3 +1,4 @@
+import { fastProcessIdentityEnv } from './fast-process-identity.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -139,7 +140,7 @@ test('aloop-eval --json keeps run progress and summaries off stdout, including q
   `,
   );
   const cli = fileURLToPath(new URL('../bin/eval.mjs', import.meta.url));
-  const { stdout, stderr } = await exec(process.execPath, [cli, spec, '--json']);
+  const { stdout, stderr } = await exec(process.execPath, [cli, spec, '--json'], { env: fastProcessIdentityEnv() });
   const { results, summaries } = JSON.parse(stdout);
   assert.deepEqual(
     results.map(({ completed }) => completed),

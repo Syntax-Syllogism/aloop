@@ -10,7 +10,6 @@ export {
   getRunStatus,
   listRunStatuses,
   getAggregateMetrics,
-  runOperationalCommand,
   listRuns,
   getRun,
   inspectRun,

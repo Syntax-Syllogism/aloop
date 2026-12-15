@@ -35,9 +35,10 @@ A recorded `repeated-blockers` override from the [repeated-blocker judge](judge.
 
 Then it runs the backend precheck, pushes with upstream tracking, and reads the
 remote branch SHA. If that SHA differs from the attested local head, the run
-stalls before any PR is created or updated. Rerunning the evidence phase can
-replace a previous evidence commit using a Git lease pinned to the recorded
-replacement SHA. The driver adds the recorded Evidence section to the body,
+stalls before any PR is created or updated. The bundled backends push without
+force except when replacing aloop's own recorded evidence commit. That push
+uses `--force-with-lease` pinned to the recorded `replacesEvidenceSha`.
+The driver adds the recorded Evidence section to the body,
 updates or creates the branch's PR, and looks it up once more.
 
 The final PR must report the configured base branch, the attested head SHA, the draft state, a URL, and a numeric PR number. A missing or mismatched value stalls the run. A stalled publish phase stays incomplete, so `--resume` retries it with the existing run artifacts and commits intact.

@@ -1,0 +1,23 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "parallel-runs",
+  "startedAt": "2026-12-14T09:18:44.706Z",
+  "finishedAt": "2026-12-14T09:18:48.831Z",
+  "commit": "7548e2d4f43541e8b36587027135b2559b8bfb19",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Both runs complete",
+      "outcome": "passed"
+    },
+    {
+      "name": "Runs have distinct worktrees and branches",
+      "outcome": "passed"
+    },
+    {
+      "name": "Both branches were published",
+      "outcome": "passed"
+    }
+  ]
+}

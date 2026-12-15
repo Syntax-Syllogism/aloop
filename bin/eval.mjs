@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isMainEntrypoint } from '../src/entrypoint.mjs';
 import { readPackageVersion } from '../src/version.mjs';
+import { runAgentSetup, setupSummary } from '../src/agent-setup.mjs';
 import { formatEvalSummaryTable, formatEvalTable, runEval, summarizeEval } from '../src/eval.mjs';
 import { withProgressOutput } from '../src/reporter.mjs';
 
@@ -15,6 +16,8 @@ export function usage() {
     'Runs the task corpus and model/config matrix exported by <spec.mjs>',
     '(a default export, or named `corpus` and `matrix` exports) through the',
     'loop and reports completion, escaped defects, convergence, cost, and time.',
+    '',
+    `  aloop-eval agents install   ${setupSummary}`,
     '',
     'Options:',
     '      --json    Emit machine-readable JSON instead of tables',
@@ -64,7 +67,12 @@ export async function runEvalCli(argv, { cwd = process.cwd(), output = console }
 
 if (isMainEntrypoint(import.meta.url)) {
   try {
-    await runEvalCli(process.argv.slice(2));
+    const argv = process.argv.slice(2);
+    if (argv[0] === 'agents') {
+      process.exitCode = await runAgentSetup('aloop-eval', argv.slice(1));
+    } else {
+      await runEvalCli(argv);
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

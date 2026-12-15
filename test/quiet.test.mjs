@@ -196,6 +196,54 @@ test('claude tool results never count as network or usage diagnostics', async ()
   assert.equal(monitor.failure('implement', 'start'), null);
 });
 
+test('Claude prose and successful results do not count as network diagnostics', async () => {
+  for (const event of [
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'ECONNREFUSED and fetch failed' }] } },
+    { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'fetch failed' }] } },
+    { type: 'result', is_error: false, result: 'API Error: Connection error' },
+    { type: 'system', message: 'API Error: Connection error' },
+    { type: 'api_error', error: { message: 'API Error: Connection error' } },
+    { type: 'result', is_error: true, errors: ['API Error: Connection error'] },
+  ]) {
+    const monitor = createNetworkMonitor({ name: 'demo', log() {}, persist() {} });
+    const command = monitor.observe('implement', 'claude', 'start', 'claude');
+    command.write(`${JSON.stringify(event)}\n`, 'stdout');
+    await command.end();
+    const diagnostic = event.type === 'system' || event.type === 'api_error' || event.is_error === true;
+    assert.equal(Boolean(monitor.current('start')), diagnostic, JSON.stringify(event));
+  }
+});
+
+test('Claude usage limits count only in diagnostic events or plain text', async () => {
+  const limit = 'Claude AI usage limit reached';
+  for (const [event, diagnostic] of [
+    [{ type: 'assistant', message: { content: [{ type: 'text', text: limit }] } }, false],
+    [{ type: 'assistant', message: { content: [{ type: 'thinking', thinking: limit }] } }, false],
+    [{ type: 'result', is_error: false, result: limit }, false],
+    [{ type: 'system', message: limit }, true],
+    [{ type: 'api_error', error: { message: limit } }, true],
+    [{ type: 'error', message: limit }, true],
+    [{ type: 'result', is_error: true, errors: [limit] }, true],
+    [limit, true],
+  ]) {
+    const saved = [];
+    const monitor = createNetworkMonitor({
+      name: 'demo',
+      log() {},
+      persist() {},
+      persistUsageLimit: (snapshot) => saved.push(snapshot.detail),
+    });
+    const command = monitor.observe('implement', 'claude', 'start', 'claude');
+    const line = typeof event === 'string' ? event : JSON.stringify(event);
+    command.write(`${line}\n`, 'stdout');
+    await command.end();
+    assert.deepEqual(saved, diagnostic ? [limit] : [], line);
+    const failure = monitor.failure('implement', 'start');
+    if (diagnostic) assert.match(failure, /claude usage limit reached/);
+    else assert.equal(failure, null, line);
+  }
+});
+
 test('quiet network notices deduplicate, take over the heartbeat, then re-arm after recovery', async () => {
   const startedAt = 'phase start';
   const { output, clock, timers, renderer } = quietFixture(undefined, () => monitor.current(startedAt));
