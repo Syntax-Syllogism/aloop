@@ -73,7 +73,7 @@ Each NDJSON event has a `type` and a UTC `at` timestamp.
 | `evidence-scenario-finished` | A selected scenario produced a receipt                 | `null`                    |
 | `evidence-finished`          | The phase recorded its overall evidence result         | `null`                    |
 | `network-lost`               | A new network incident was detected                    | `null`                    |
-| `network-restored`           | Normal command output resumed after a network incident | `null`                    |
+| `network-restored`           | Output indicated recovery after a network incident     | `null`                    |
 | `usage-limit`                | An engine reported a usage limit                       | `null`                    |
 | `timeout`                    | The idle timeout elapsed                               | Not applicable            |
 

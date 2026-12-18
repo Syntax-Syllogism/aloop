@@ -1,9 +1,11 @@
+import { boundedText } from './failure.mjs';
+
 // Codex `exec` prints its own diagnostics at the start of a line, interleaved
 // with the output of the commands it runs. Anchoring its patterns there keeps a
 // file, diff, or grep result that merely mentions a diagnostic from counting.
 const CODEX_PREFIX = String.raw`^(?:ERROR|WARN(?:ING)?)\b:?.*?`;
 const CODEX_NETWORK =
-  'waiting for network|failed to connect to Responses WebSocket|Connection failed: error sending request|No such host is known|os error 11001|stream disconnected before completion';
+  'waiting for network|failed to connect to Responses WebSocket|Connection failed: error sending request|No such host is known|os error 11001|stream disconnected before completion|failed to lookup address information:';
 
 /** @type {Array<[string | null, 'lost' | 'retrying', RegExp]>} */
 const SIGNALS = [
@@ -13,7 +15,7 @@ const SIGNALS = [
     'codex',
     'lost',
     new RegExp(
-      String.raw`${CODEX_PREFIX}(?:${CODEX_NETWORK})|^(?:No such host is known|\(os error 11001\)|stream disconnected before completion)`,
+      String.raw`${CODEX_PREFIX}(?:${CODEX_NETWORK})|^(?:No such host is known|\(os error 11001\)|stream disconnected before completion|failed to lookup address information:)`,
       'i',
     ),
   ],
@@ -25,18 +27,39 @@ const SIGNALS = [
   ],
 ];
 
-/** @type {Array<[string, RegExp]>} */
+// opencode prints `Error: <message>` in its default format and puts the same
+// message (and an error type such as `provider.no-route`) in a JSON `error`
+// event. Plain lines are anchored at the start so model or tool text never
+// counts. Inside an `error` event the provider's own wording varies ("429 Too
+// Many Requests", "Provider returned error: rate limited"), so a looser set is
+// tried there and only there.
+const OPENCODE_PREFIX = String.raw`^(?:Error:\s*)?`;
+const OPENCODE_QUOTA = String.raw`Free usage limit reached|(?:usage|rate|quota|credit|spend(?:ing)?) limit (?:reached|exceeded|hit)|Rate limit(?:ed)?\b|Too Many Requests|Insufficient (?:credits|quota|balance)|Payment Required|quota exceeded`;
+const OPENCODE_UNAVAILABLE = String.raw`Free models unavailable|Model unavailable\b|provider\.no-route\b|No endpoints found\b|Service Unavailable|Provider (?:is )?(?:unavailable|overloaded)|Overloaded\b`;
+
+/** @type {Array<[string, 'quota' | 'unavailable', RegExp]>} */
 const USAGE_LIMITS = [
-  ['codex', /^ERROR:?\s*You(?:'|’)ve hit your usage limit\b/i],
+  ['codex', 'quota', /^ERROR:?\s*You(?:'|’)ve hit your usage limit\b/i],
   [
     'claude',
+    'quota',
     /^(?:Claude AI usage limit reached|(?:Claude )?usage limit reached|(?:5-hour|session|weekly|Opus|Sonnet) limit reached|You(?:'|’)ve (?:hit|reached) your (?:usage |session |weekly )?limit)\b/i,
   ],
+  ['opencode', 'quota', new RegExp(String.raw`${OPENCODE_PREFIX}(?:${OPENCODE_QUOTA})`, 'i')],
+  ['opencode', 'unavailable', new RegExp(String.raw`${OPENCODE_PREFIX}(?:${OPENCODE_UNAVAILABLE})`, 'i')],
+];
+
+/** Patterns tried only on strings from an engine's own structured error event. */
+/** @type {Array<[string, 'quota' | 'unavailable', RegExp]>} */
+const STRUCTURED_USAGE_LIMITS = [
+  ['opencode', 'quota', new RegExp(String.raw`\b(?:${OPENCODE_QUOTA})|\b(?:429|402)\b`, 'i')],
+  ['opencode', 'unavailable', new RegExp(String.raw`\b(?:${OPENCODE_UNAVAILABLE})|\b(?:502|503|529)\b`, 'i')],
 ];
 
 export function detectNetworkSignal(line, engineName) {
   if (engineName === 'codex' && /failed to decode models response/i.test(line)) return null;
   for (const [engine, kind, pattern] of SIGNALS) {
+    if (engine === null && engineName === 'codex') continue;
     if ((engine === null || engine === engineName) && pattern.test(line)) {
       return { kind, detail: line.trim() };
     }
@@ -51,9 +74,10 @@ function resetTime(line) {
 }
 
 /** Recognize an engine's own usage-limit message and the reset time it names, if any. */
-export function detectUsageLimit(line, engineName) {
-  for (const [engine, pattern] of USAGE_LIMITS) {
-    if (engine === engineName && pattern.test(line)) return { detail: line.trim(), resetsAt: resetTime(line) };
+export function detectUsageLimit(line, engineName, { structured = false } = {}) {
+  const patterns = structured ? [...USAGE_LIMITS, ...STRUCTURED_USAGE_LIMITS] : USAGE_LIMITS;
+  for (const [engine, kind, pattern] of patterns) {
+    if (engine === engineName && pattern.test(line)) return { kind, detail: line.trim(), resetsAt: resetTime(line) };
   }
   return null;
 }
@@ -70,7 +94,8 @@ export function formatNetworkStatus(network) {
 
 export function formatUsageLimitStatus(limit) {
   const resets = limit.resetsAt ? `, resets at ${limit.resetsAt}` : '';
-  return `${limit.source} hit at ${formatClock(limit.at)} in ${limit.phase}${resets} (${limit.detail})`;
+  const what = limit.kind === 'unavailable' ? ' unavailable' : ' hit';
+  return `${limit.source}${what} at ${formatClock(limit.at)} in ${limit.phase}${resets} (${limit.detail})`;
 }
 
 function recoveryDuration(ms) {
@@ -148,6 +173,7 @@ export function createNetworkMonitor({
       if (current?.phase !== phase || current.source !== source || phaseStart !== startedAt) current = null;
       if (limit?.phase !== phase || limit.source !== source || phaseStart !== startedAt) limit = null;
       phaseStart = startedAt;
+      let attemptLimit = null;
       const pending = { stdout: '', stderr: '' };
       const observeLine = (raw, stream) => {
         const line = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim();
@@ -155,24 +181,35 @@ export function createNetworkMonitor({
         const event = parseEvent(line);
         const diagnosticEvent =
           !event ||
-          engine !== 'claude' ||
-          ['system', 'api_error', 'error'].includes(event.type) ||
-          (event.type === 'result' && event.is_error === true);
+          (engine === 'claude'
+            ? ['system', 'api_error', 'error'].includes(event.type) ||
+              (event.type === 'result' && event.is_error === true)
+            : engine === 'opencode'
+              ? event.type === 'error'
+              : true);
         let candidates = [line];
         if (event) candidates = diagnosticEvent ? [...diagnosticStrings(event)] : [];
         const at = now();
-        const usage = engine ? firstMatch(candidates, (candidate) => detectUsageLimit(candidate, engine)) : null;
+        const usage = engine
+          ? firstMatch(candidates, (candidate) => detectUsageLimit(candidate, engine, { structured: Boolean(event) }))
+          : null;
         if (usage) {
           if (limit) return;
           limit = {
             phase,
             source,
+            kind: usage.kind,
             at: new Date(at).toISOString(),
             resetsAt: usage.resetsAt,
-            detail: usage.detail.slice(0, 300),
+            detail: boundedText(usage.detail, 300),
           };
+          attemptLimit = limit;
           const resets = limit.resetsAt ? ` It resets at ${limit.resetsAt};` : '';
-          log(`[${formatClock(at)}] ⚠ usage: ${source} hit its usage limit.${resets} resume the run after the reset.`);
+          log(
+            usage.kind === 'unavailable'
+              ? `[${formatClock(at)}] ⚠ usage: ${source} reports its model or provider unavailable.`
+              : `[${formatClock(at)}] ⚠ usage: ${source} hit its usage limit.${resets} resume the run after the reset.`,
+          );
           const snapshot = limit;
           enqueue(() => persistUsageLimit(snapshot));
           return;
@@ -187,7 +224,7 @@ export function createNetworkMonitor({
             lostAt: alreadyLost ? current.lostAt : timestamp,
             lastSignalAt: timestamp,
             restoredAt: null,
-            detail: signal.detail.slice(0, 300),
+            detail: boundedText(signal.detail, 300),
           };
           if (!alreadyLost) {
             log(
@@ -198,7 +235,8 @@ export function createNetworkMonitor({
         } else if (
           current &&
           !current.restoredAt &&
-          stream === 'stdout' &&
+          // Codex writes a model message under this header on stderr.
+          (stream === 'stdout' || (engine === 'codex' && line === 'codex')) &&
           !event?.is_error &&
           !event?.error &&
           !/^(?:error\b|warn(?:ing)?\b|fatal\b)|failed to decode models response/i.test(line) &&
@@ -212,6 +250,10 @@ export function createNetworkMonitor({
         }
       };
       return {
+        /** The usage limit or outage this invocation reported, if any. */
+        usageLimit() {
+          return attemptLimit;
+        },
         write(text, stream) {
           const lines = (pending[stream] + text).split(/\r\n|[\r\n]/);
           pending[stream] = lines.pop();
@@ -225,11 +267,19 @@ export function createNetworkMonitor({
         },
       };
     },
+    /** Forget the phase's usage limit once a fallback engine takes over. */
+    clearUsageLimit() {
+      limit = null;
+    },
     failure(phase, startedAt) {
       if (phaseStart !== startedAt) return null;
       if (limit?.phase === phase) {
+        const resume = `aloop --resume --name ${name} --from ${resumePhase(phase)}`;
+        if (limit.kind === 'unavailable') {
+          return `${phase} failed: ${limit.source} model or provider unavailable (${limit.detail}). Wait for it to return or configure a fallback engine, then resume with: ${resume}`;
+        }
         const reset = limit.resetsAt ? ` at ${limit.resetsAt}` : '';
-        return `${phase} failed: ${limit.source} usage limit reached (${limit.detail}). Wait for the reset${reset}, then resume with: aloop --resume --name ${name} --from ${resumePhase(phase)}`;
+        return `${phase} failed: ${limit.source} usage limit reached (${limit.detail}). Wait for the reset${reset}, then resume with: ${resume}`;
       }
       if (current?.phase !== phase) return null;
       if (current.restoredAt && now() - Date.parse(current.lastSignalAt) > 120_000) return null;

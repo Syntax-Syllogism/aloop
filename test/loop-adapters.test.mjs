@@ -461,7 +461,10 @@ test('preset prompt resolution supports bundled, external, and unset values', as
   assert.equal(bundled, join(packagePresets, 'work-item', 'prompts'));
   assert.equal(await resolvePresetPromptDir(''), null);
   assert.equal(await resolvePresetPromptDir('   '), null);
-  await assert.rejects(resolvePresetPromptDir('missing'), /Unknown preset "missing"\. Available: work-item/);
+  await assert.rejects(
+    resolvePresetPromptDir('missing'),
+    /Unknown preset "missing"\. Available: maintenance-bot, work-item/,
+  );
 
   const root = await mkdtemp(join(tmpdir(), 'loop-preset-'));
   await mkdir(join(root, 'preset', 'prompts'), { recursive: true });
@@ -559,6 +562,35 @@ test('default prompts contain no work-item-specific references', async () => {
   for (const file of promptFiles) {
     const body = await readFile(join(packagePrompts, file), 'utf8');
     assert.doesNotMatch(body, forbidden, `${file} should remain generic`);
+  }
+});
+
+test('maintenance-bot preset prompts use only placeholders their phase supplies', async () => {
+  const promptDir = await resolvePresetPromptDir('maintenance-bot');
+  assert.equal(promptDir, join(packagePresets, 'maintenance-bot', 'prompts'));
+  const runWide = new Set([
+    'TASK',
+    'TASK_FILE',
+    'TASK_NAME',
+    'TASK_DIR',
+    'TASK_CONTEXT',
+    'BRANCH',
+    'BASE_BRANCH',
+    'REPO',
+    'RUN_DIR',
+    'REMOTE',
+    'GATE_COMMANDS',
+    'UNRESOLVED_FINDINGS',
+  ]);
+  const placeholders = (body) => new Set([...body.matchAll(/\{\{([A-Z_]+)\}\}/g)].map((match) => match[1]));
+  const files = (await readdir(promptDir)).filter((file) => file.endsWith('.md')).sort();
+  assert.deepEqual(files, ['address.md', 'fix-gate.md', 'implement.md', 'pr-description.md', 'review.md']);
+  for (const file of files) {
+    const supplied = placeholders(await readFile(join(packagePrompts, file), 'utf8'));
+    if (file === 'review.md') supplied.add('REVIEW_TASK_FILE');
+    for (const name of placeholders(await readFile(join(promptDir, file), 'utf8'))) {
+      assert.ok(runWide.has(name) || supplied.has(name), `${file} uses {{${name}}}, which its phase does not supply`);
+    }
   }
 });
 
@@ -688,7 +720,7 @@ test('configured adapters override built-ins and unknown errors list configured 
   assert.equal(adapterFor('claude', { claude: customClaude }), customClaude);
   assert.throws(
     () => adapterFor('missing', { mytool: customClaude }),
-    /Unsupported engine "missing".*claude, codex, agy, gemini, mytool/,
+    /Unsupported engine "missing".*claude, codex, agy, gemini, opencode, mytool/,
   );
 });
 
@@ -1844,7 +1876,7 @@ test('init refuses partial clobbers, supports force, and leaves extra prompts in
   assert.equal(await readFile(join(root, '.loop', 'prompts', 'custom.md'), 'utf8'), 'keep me\n');
   await assert.rejects(
     initScaffold({ cwd: root, preset: 'unknown' }),
-    /Unknown preset "unknown"\. Available: work-item/,
+    /Unknown preset "unknown"\. Available: maintenance-bot, work-item/,
   );
 });
 

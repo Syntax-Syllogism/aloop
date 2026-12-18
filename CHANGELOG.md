@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-18
+
+### Added
+
+- Added a native `opencode` engine
+- Added engine fallback lists, so a run can take an ordered list of engines in configuration
+
+### Fixed
+
+- Fixed false network-loss reports triggered by Codex command output
+
 ## [0.15.0] - 2026-12-15
 
 ### Added

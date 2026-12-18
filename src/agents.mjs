@@ -81,13 +81,16 @@ export async function resolveAgentDefinition(name, options) {
       ? ['.codex/agents', '.claude/agents', '.gemini/agents']
       : engine === 'agy'
         ? ['.agents/agents']
-        : [`.${engine}/agents`];
-  const locations = [
-    ...directories.map((dir) => join(root, dir)),
-    ...(engine === 'agy' && support !== 'inline'
+        : engine === 'opencode'
+          ? ['.opencode/agents', '.opencode/agent']
+          : [`.${engine}/agents`];
+  const homeLocations =
+    engine === 'agy' && support !== 'inline'
       ? [join(homeDir, '.gemini/config/agents')]
-      : directories.map((dir) => join(homeDir, dir))),
-  ];
+      : engine === 'opencode' && support !== 'inline'
+        ? [join(homeDir, '.config/opencode/agents'), join(homeDir, '.config/opencode/agent')]
+        : directories.map((dir) => join(homeDir, dir));
+  const locations = [...directories.map((dir) => join(root, dir)), ...homeLocations];
   const candidates = (await Promise.all(locations.map(definitions))).flat();
   return (
     candidates.find((item) => item.frontmatter.name === name) ??
@@ -199,7 +202,11 @@ export function agentDiagnostic(code, phase, engine, agent, detail = '') {
 }
 
 /** Ignore session listings (some Claude versions use `agents` for background sessions). */
+// opencode ships these agents without definition files and has no listing command.
+const OPENCODE_BUILT_IN_AGENTS = ['build', 'plan', 'general', 'explore'];
+
 async function listedAgents(engine, repoRoot, commandRunner) {
+  if (engine === 'opencode') return OPENCODE_BUILT_IN_AGENTS;
   try {
     const result = await commandRunner(engine, engine === 'claude' ? ['agents', '--json'] : ['agents'], {
       cwd: repoRoot,
@@ -254,7 +261,7 @@ export async function diagnoseAgents(config, options) {
     const found = customNative
       ? null
       : await resolveAgentDefinition(engine.agent, { engine: engine.name, repoRoot, homeDir, support });
-    if (!customNative && !found && support === 'native' && ['claude', 'agy'].includes(engine.name)) {
+    if (!customNative && !found && support === 'native' && ['claude', 'agy', 'opencode'].includes(engine.name)) {
       if (!listings.has(engine.name))
         listings.set(engine.name, await listedAgents(engine.name, repoRoot, commandRunner));
     }

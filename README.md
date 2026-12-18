@@ -58,7 +58,7 @@ The default pipeline:
 
 The opt-in [evidence phase](docs/evidence.md) runs advisory scenarios after review and reports the results in the pull request.
 
-When an engine, setup command, or gate reports a network problem, aloop shows a notice as the command keeps running. This includes `--quiet` runs, whose heartbeat shows how long the connection has been down. If the phase stalls, the failure includes a resume command. Use `aloop status <name>` to see the last recorded network incident. When Codex or Claude reports a usage limit, the phase stalls with the reset time the engine gave instead. See [Quiet mode](docs/loop.md#quiet-mode).
+When an engine, setup command, or gate reports a network problem, aloop shows a notice as the command keeps running. This includes `--quiet` runs, whose heartbeat shows how long the connection has been down. If the phase stalls, the failure includes a resume command. Use `aloop status <name>` to see the last recorded network incident. When Codex, Claude, or opencode reports a usage limit or a model outage, the phase falls back to the next configured engine. If none is left, it stalls with the reset time the engine gave. See [Quiet mode](docs/loop.md#quiet-mode).
 
 Phases pass work to each other through files, not shared agent sessions. A review verdict looks like `{ verdict, summary, blocking, nits }`, and a malformed one fails closed. The runner never merges a branch, and it never mistakes an agent's prose for a test result.
 
@@ -103,7 +103,7 @@ If a per-platform entry lacks the variant for the current host (say, only `posix
 
 Select existing CLI personas with `engines.<phase>.agent`; see [Named agents](docs/agents.md) for requirements and support.
 
-The built-in engines are `claude`, `codex`, `agy`, and `gemini`. The matching CLI must already be installed and signed in. An engine can set its own `model` and `effort`. Gemini has no effort setting, so aloop ignores `effort` for it. Use `--config` to load a config file from outside the repository. Command-line phase and round options override the config.
+The built-in engines are `claude`, `codex`, `agy`, `gemini`, and `opencode`. The matching CLI must already be installed and signed in. An engine can set its own `model` and `effort`. Gemini and opencode have no effort setting, so aloop ignores `effort` for them; with opencode, pick a model variant such as `provider/model#high` instead. A phase can list engines, such as `implement: ['opencode', 'codex']`. If one reports a usage limit or a model outage, the phase moves on to the next. See [Fallback engines](docs/loop.md#fallback-engines). Use `--config` to load a config file from outside the repository. Command-line phase and round options override the config.
 
 GitLab publishing is built in too. Set `publish: { backend: 'gitlab', draft: true }` to use the signed-in `glab` CLI. For a REST or MCP integration, import `gitlabBackend` and pass in a small GitLab transport:
 
@@ -130,7 +130,7 @@ If your repository uses Markdown work items, use the bundled preset:
 aloop --preset work-item --task-file ./work-items/example.md
 ```
 
-Set `preset: 'work-item'` in `loop.config.mjs` to use it on every run. The preset activates its prompts at run time without copying them into `.loop/prompts/`, and your own prompt files still win, file by file. For an editable copy of the sample config and prompts, run `aloop init --preset work-item`. See [`docs/loop.md`](docs/loop.md#configuration) for precedence, external preset paths, and resuming.
+Set `preset: 'work-item'` in `loop.config.mjs` to use it on every run. The preset activates its prompts at run time without copying them into `.loop/prompts/`, and your own prompt files still win, file by file. For an editable copy of the sample config and prompts, run `aloop init --preset work-item`. For unattended maintenance runs that end in a draft pull request, use `--preset maintenance-bot`. See [`docs/loop.md`](docs/loop.md#configuration) for precedence, external preset paths, and resuming.
 
 ## Working up to unattended runs
 

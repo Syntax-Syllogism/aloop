@@ -6,7 +6,14 @@ import { computeAggregateMetrics, computeRunMetrics } from '../src/metrics.mjs';
 import { publishingAttestation } from '../src/policy.mjs';
 import { runLoop } from '../src/pipeline.mjs';
 import { RunState } from '../src/state.mjs';
-import { git, judgeFixture, withFixturePath, manifestFor } from './judge-loop-fixtures.mjs';
+import {
+  git,
+  judgeFixture,
+  withFixturePath,
+  withFixturePaths,
+  captureLines,
+  manifestFor,
+} from './judge-loop-fixtures.mjs';
 
 test('continue override completes the review and is publish-attestable after its gate', async () => {
   const { root, taskFile, bin } = await judgeFixture({ onRepeat: 'continue' });
@@ -22,40 +29,29 @@ test('continue override completes the review and is publish-attestable after its
 });
 
 test('runner logs each judge decision and counts judge stalls in metrics', async () => {
-  const repeated = await judgeFixture();
+  const [repeated, partial, failed] = await Promise.all([
+    judgeFixture(),
+    judgeFixture({ judge: 'partial' }),
+    judgeFixture({ judge: 'timeout', timeoutMs: 10 }),
+  ]);
   const repeatedLines = [];
-  const repeatedSummary = await withFixturePath(
-    repeated.bin,
+  const partialLines = [];
+  const failedLines = [];
+  const [repeatedSummary, partialSummary, failedSummary] = await withFixturePaths(
+    [repeated.bin, partial.bin, failed.bin],
     () =>
-      runLoop({
-        args: { taskFile: repeated.taskFile, cwd: repeated.root, yes: true },
-      }),
-    repeatedLines,
+      Promise.all([
+        captureLines(repeatedLines, () =>
+          runLoop({ args: { taskFile: repeated.taskFile, cwd: repeated.root, yes: true } }),
+        ),
+        captureLines(partialLines, () =>
+          runLoop({ args: { taskFile: partial.taskFile, cwd: partial.root, yes: true } }),
+        ),
+        captureLines(failedLines, () => runLoop({ args: { taskFile: failed.taskFile, cwd: failed.root, yes: true } })),
+      ]),
   );
   assert.ok(repeatedLines.includes('  judge (round 2): repeated (1/1 blockers matched) → stall'));
-
-  const partial = await judgeFixture({ judge: 'partial' });
-  const partialLines = [];
-  const partialSummary = await withFixturePath(
-    partial.bin,
-    () =>
-      runLoop({
-        args: { taskFile: partial.taskFile, cwd: partial.root, yes: true },
-      }),
-    partialLines,
-  );
   assert.ok(partialLines.includes('  judge (round 2): not repeated (1/2 blockers matched) → keep going'));
-
-  const failed = await judgeFixture({ judge: 'timeout', timeoutMs: 10 });
-  const failedLines = [];
-  const failedSummary = await withFixturePath(
-    failed.bin,
-    () =>
-      runLoop({
-        args: { taskFile: failed.taskFile, cwd: failed.root, yes: true },
-      }),
-    failedLines,
-  );
   assert.ok(failedLines.includes('  judge (round 2): failed closed (Judge function timed out after 10ms.) → stall'));
 
   const manifests = await Promise.all([repeatedSummary, partialSummary, failedSummary].map(manifestFor));

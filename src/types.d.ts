@@ -131,10 +131,28 @@ export interface Renderer {
   failure?: () => Record<string, unknown> | null;
 }
 
-export interface Engine extends Agent {}
+export interface Engine extends Agent {
+  /**
+   * Engines tried in order when an attempt fails on a usage quota or a model
+   * or provider outage. Each inherits omitted fields like any phase entry.
+   */
+  fallbacks?: Engine[];
+}
 
-/** A configured phase entry can inherit any omitted fields from its base. */
+/** A normalized phase entry can inherit any omitted fields from its base. */
 export type EngineEntry = string | Partial<Engine>;
+
+type EngineFields = Partial<Omit<Engine, 'fallbacks'>>;
+
+/**
+ * A phase entry as written in a config file. A list reads as the primary
+ * engine followed by its fallbacks; config normalization turns it into
+ * an EngineEntry with `fallbacks`.
+ */
+export type EngineEntryInput =
+  | string
+  | (EngineFields & { fallbacks?: Array<string | EngineFields> })
+  | [string | EngineFields, ...Array<string | EngineFields>];
 
 export interface Budget {
   tokens?: number;
@@ -297,6 +315,8 @@ export interface ManifestEntry {
   inputSha?: string;
   outputSha?: string;
   approvedSha?: string;
+  /** Set on an attempt that hit a usage limit and handed the phase to a fallback engine. */
+  fallback?: { name: string; model?: string; effort?: string; agent?: string };
   evidence?: EvidenceResult;
   runnerCommit?: {
     message: string;

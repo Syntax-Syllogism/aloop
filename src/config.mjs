@@ -6,7 +6,7 @@ import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PERMISSIONS, validateAgent } from './adapters.mjs';
+import { PERMISSIONS, resolveEngine } from './adapters.mjs';
 import { normalizeHermeticConfig, resolvePhaseHermetic } from './hermetic.mjs';
 import { normalizeReviewRouting } from './review-routing.mjs';
 
@@ -525,15 +525,42 @@ function assertPublishablePhaseOrder(resolvedPhases) {
   }
 }
 
-function normalizeEngineEntry(entry, phaseName, { requireName }) {
-  const agent = typeof entry === 'string' ? { name: entry } : entry;
-  if (!agent || typeof agent !== 'object' || Array.isArray(agent)) {
-    throw new Error(`Engine "${phaseName}" must be a name string or descriptor object.`);
-  }
-  for (const field of Object.keys(agent)) {
-    if (!['name', 'model', 'effort', 'agent'].includes(field)) {
-      throw new Error(`Engine "${phaseName}" has unknown field "${field}"; expected name, model, effort, agent.`);
+function normalizeEngineEntry(entry, phaseName, { requireName, allowFallbacks = true }) {
+  // A list is a primary engine followed by its fallbacks, tried in order when
+  // the one before it reports a usage limit or an unavailable provider.
+  if (Array.isArray(entry)) {
+    if (!allowFallbacks) throw new Error(`Engine "${phaseName}" fallbacks cannot themselves be lists.`);
+    if (!entry.length) throw new Error(`Engine "${phaseName}" must list at least one engine.`);
+    const [first, ...rest] = entry;
+    if (first && typeof first === 'object' && !Array.isArray(first) && Object.hasOwn(first, 'fallbacks')) {
+      throw new Error(`Engine "${phaseName}" sets fallbacks inside a list; use one form or the other.`);
     }
+    const primary = typeof first === 'string' ? { name: first } : first;
+    if (!primary || typeof primary !== 'object' || Array.isArray(primary)) {
+      throw new Error(`Engine "${phaseName}" must start with a name string or descriptor object.`);
+    }
+    return normalizeEngineEntry({ ...primary, fallbacks: rest }, phaseName, { requireName });
+  }
+  const agent = typeof entry === 'string' ? { name: entry } : entry;
+  if (!agent || typeof agent !== 'object') {
+    throw new Error(`Engine "${phaseName}" must be a name string, descriptor object, or list of them.`);
+  }
+  const fields = allowFallbacks
+    ? ['name', 'model', 'effort', 'agent', 'fallbacks']
+    : ['name', 'model', 'effort', 'agent'];
+  for (const field of Object.keys(agent)) {
+    if (!fields.includes(field)) {
+      throw new Error(`Engine "${phaseName}" has unknown field "${field}"; expected ${fields.join(', ')}.`);
+    }
+  }
+  let fallbacks;
+  if (agent.fallbacks !== undefined) {
+    if (!Array.isArray(agent.fallbacks)) {
+      throw new Error(`Engine "${phaseName}" has invalid fallbacks; expected a list of engines.`);
+    }
+    fallbacks = agent.fallbacks.map((fallback, index) =>
+      normalizeEngineEntry(fallback, `${phaseName}.fallbacks[${index}]`, { requireName: false, allowFallbacks: false }),
+    );
   }
   if (requireName && (typeof agent.name !== 'string' || !agent.name)) {
     throw new Error(`Engine "${phaseName}" is missing a non-empty name.`);
@@ -555,6 +582,7 @@ function normalizeEngineEntry(entry, phaseName, { requireName }) {
     ...(agent.model ? { model: agent.model } : {}),
     ...(agent.effort ? { effort: agent.effort } : {}),
     ...(agent.agent ? { agent: agent.agent } : {}),
+    ...(fallbacks ? { fallbacks } : {}),
   };
 }
 
@@ -569,7 +597,7 @@ function normalizeEngines(engines, customAdapters) {
     ]),
   );
   if (!normalized.default) throw new Error('`engines` must define a `default` entry.');
-  normalized.default = validateAgent(/** @type {Engine} */ (normalized.default), customAdapters);
+  normalized.default = resolveEngine(normalized.default, /** @type {Engine} */ (normalized.default), customAdapters);
   return normalized;
 }
 

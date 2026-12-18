@@ -19,6 +19,7 @@ import { APPROVED } from '../src/verdict.mjs';
 import { formatPhase, withProgressOutput } from '../src/reporter.mjs';
 import { watchRuns } from '../src/run-read.mjs';
 import workItemPreset from '../presets/work-item/loop.config.mjs';
+import maintenanceBotPreset from '../presets/maintenance-bot/loop.config.mjs';
 import { git, repoFixture, createBranchWithCommit } from './loop-fixtures.mjs';
 
 test('policy allows skipping only optional non-gate, non-verdict phases', () => {
@@ -986,6 +987,19 @@ test('the work-item preset puts docs before the gated review loop', () => {
   assert.deepEqual(workItemPreset.phases, [
     'implement',
     'docs',
+    'gate',
+    'review',
+    'address',
+    'pr-description',
+    'publish',
+  ]);
+});
+
+test('the maintenance-bot preset falls back across engines and skips the docs phase', () => {
+  assert.ok(Array.isArray(maintenanceBotPreset.engines.default));
+  assert.ok(maintenanceBotPreset.engines.default.length > 1);
+  assert.deepEqual(maintenanceBotPreset.phases, [
+    'implement',
     'gate',
     'review',
     'address',

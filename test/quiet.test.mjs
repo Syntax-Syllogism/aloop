@@ -62,6 +62,9 @@ function quietFixture(heartbeatMs = 10 * MINUTE, network) {
   return { output, clock, timers, renderer };
 }
 
+const npmDnsError =
+  'npm error network request to https://registry.npmjs.org/example failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org';
+
 test('network detector recognizes engine and command diagnostics', () => {
   for (const line of [
     'ERROR: Reconnecting... waiting for network',
@@ -71,6 +74,9 @@ test('network detector recognizes engine and command diagnostics', () => {
     'No such host is known.',
     '(os error 11001)',
     'stream disconnected before completion',
+    'stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
+    'failed to lookup address information: nodename nor servname provided',
+    'ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: IO error: failed to lookup address information: Try again',
   ])
     assert.deepEqual(detectNetworkSignal(line, 'codex'), { kind: 'lost', detail: line });
   assert.equal(detectNetworkSignal('ERROR: Reconnecting... 2/5', 'codex').kind, 'retrying');
@@ -91,6 +97,7 @@ test('network detector recognizes engine and command diagnostics', () => {
     'ECONNRESET',
     'ETIMEDOUT',
     'fetch failed',
+    npmDnsError,
   ])
     assert.deepEqual(detectNetworkSignal(line, 'claude'), { kind: 'lost', detail: line });
   for (const line of [
@@ -99,6 +106,7 @@ test('network detector recognizes engine and command diagnostics', () => {
     'fatal: Could not resolve host',
     'npm ERR! network',
     'npm error network',
+    npmDnsError,
   ]) {
     assert.deepEqual(detectNetworkSignal(line), { kind: 'lost', detail: line });
   }
@@ -113,14 +121,43 @@ test('network detector ignores diagnostics quoted in codex tool output', () => {
     "+    const detail = 'ERROR: Reconnecting... waiting for network';",
     "test/quiet.test.mjs:73:    'stream disconnected before completion',",
     "assert.equal(detectNetworkSignal('ERROR: Reconnecting... 2/5', 'codex').kind, 'retrying');",
+    npmDnsError,
+    "const hint = 'npm error network';",
+    "const error = 'failed to lookup address information: Try again';",
   ])
     assert.equal(detectNetworkSignal(line, 'codex'), null, line);
+});
+
+test('Codex reports a genuine incident and recovers when a model message resumes on stderr', async () => {
+  const clock = fakeClock();
+  const saved = [];
+  const monitor = createNetworkMonitor({
+    name: 'demo',
+    now: clock.now,
+    log() {},
+    persist: (state) => saved.push(state),
+  });
+  const command = monitor.observe('implement', 'codex', 'start', 'codex');
+  command.write(`${npmDnsError}\n`, 'stderr');
+  assert.equal(monitor.current('start'), null);
+  assert.equal(monitor.failure('implement', 'start'), null);
+  command.write('ERROR: Reconnecting... 1/5\n', 'stderr');
+  command.write(`${npmDnsError}\nWARN: retrying the connection\n`, 'stderr');
+  assert.equal(monitor.current('start').restoredAt, null);
+  clock.advance(3 * MINUTE);
+  command.write('\x1b[35mcodex\x1b[0m\nWorking again\n', 'stderr');
+  await command.end();
+  assert.deepEqual(
+    saved.map(({ restoredAt }) => restoredAt),
+    [null, new Date(clock.now()).toISOString()],
+  );
+  assert.equal(monitor.failure('implement', 'start'), null);
 });
 
 test('usage limits are recognized with their reset time', () => {
   const codex =
     'ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:25 PM.';
-  assert.deepEqual(detectUsageLimit(codex, 'codex'), { detail: codex, resetsAt: '6:25 PM' });
+  assert.deepEqual(detectUsageLimit(codex, 'codex'), { kind: 'quota', detail: codex, resetsAt: '6:25 PM' });
   assert.equal(detectUsageLimit("ERROR: You've hit your usage limit.", 'codex').resetsAt, null);
   assert.equal(detectUsageLimit(codex, 'claude'), null);
   assert.equal(detectUsageLimit(codex, null), null);

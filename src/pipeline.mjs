@@ -11,6 +11,8 @@ import { createLogWriter } from './log-writer.mjs';
 import packageJson from '../package.json' with { type: 'json' };
 import {
   adapterFor,
+  engineChain,
+  engineKey,
   permissionLevel,
   PERMISSIONS,
   passthroughRenderer,
@@ -99,7 +101,11 @@ function overrideSavedEngines(agentSettings, { engine, model, effort }, customAd
   const overriddenSettings = Object.fromEntries(
     Object.entries(agentSettings).map(([phaseName, agent]) => {
       if (agent.name === target.name && agent.model === target.model && agent.effort === target.effort) {
-        return [phaseName, agent];
+        // The override names one engine; a saved fallback chain does not survive it.
+        if (!agent.fallbacks) return [phaseName, agent];
+        const { fallbacks, ...primary } = agent;
+        overrides[phaseName] = { from: agent, to: primary };
+        return [phaseName, primary];
       }
       const overridden = { ...target, ...(agent.name === target.name && agent.agent ? { agent: agent.agent } : {}) };
       overrides[phaseName] = { from: agent, to: overridden };
@@ -144,7 +150,10 @@ function logAgentSettings(agentSettings) {
   if (!settings.length) return;
   const width = Math.max(...settings.map(([phaseName]) => phaseName.length));
   settings.forEach(([phaseName, agent], index) => {
-    log(`${index === 0 ? 'engines   :' : '           '} ${phaseName.padEnd(width)}  ${describeAgent(agent)}`);
+    const fallbacks = agent.fallbacks?.length ? ` → ${agent.fallbacks.map(describeAgent).join(' → ')}` : '';
+    log(
+      `${index === 0 ? 'engines   :' : '           '} ${phaseName.padEnd(width)}  ${describeAgent(agent)}${fallbacks}`,
+    );
   });
 }
 
@@ -818,7 +827,11 @@ async function runSetup(commands, ctx) {
 
 async function captureEngineVersions(agentSettings, customAdapters, cwd) {
   const versions = {};
-  const engines = new Map(Object.values(agentSettings).map((agent) => [agent.name, agent]));
+  const engines = new Map(
+    Object.values(agentSettings)
+      .flatMap(engineChain)
+      .map((agent) => [agent.name, agent]),
+  );
   for (const [name, agent] of engines) {
     const adapter = adapterFor(name, customAdapters);
     if (!adapter.version) continue;
@@ -887,7 +900,61 @@ async function checkoutBranchError(phase, ctx, branch) {
   return current === branch ? null : new CheckoutBranchError(phase, current, branch);
 }
 
+/**
+ * Run an agent phase on its engine, falling back down the configured list.
+ *
+ * A phase engine may list fallbacks. When an attempt fails and its engine
+ * reported a usage limit or an unavailable model/provider, that engine/model is
+ * marked exhausted for the rest of this process and the phase runs again on
+ * the next one, on the worktree as the failed attempt left it. Any other
+ * failure stops the phase as before. Later phases skip exhausted engines, so a
+ * spent quota is paid for once. A resume starts with a clean slate, because a
+ * quota may have reset in the meantime.
+ */
 async function runAgent(phase, ctx, variables) {
+  const configured = ctx.agentSettings[phase.name] ?? resolvePhaseAgent(ctx.config, phase);
+  const chain = engineChain(configured);
+  if (chain.length === 1) return runAgentAttempt(phase, ctx, variables, chain[0]);
+  ctx.exhaustedEngines ??= new Set();
+  const available = chain.filter((agent) => !ctx.exhaustedEngines.has(engineKey(agent)));
+  for (const agent of chain.filter((candidate) => !available.includes(candidate))) {
+    log(`  skipping ${describeAgent(agent)}: exhausted earlier in this run`);
+  }
+  // With every engine spent, run the last one anyway: it fails fast with the
+  // engine's own message, which is what the operator needs to see.
+  const candidates = available.length ? available : [chain.at(-1)];
+  if (ctx.dryRun) {
+    log(`  fallbacks: ${candidates.slice(1).map(describeAgent).join(' → ') || '(none left)'}`);
+    return runAgentAttempt(phase, ctx, variables, candidates[0]);
+  }
+  for (const [index, agent] of candidates.entries()) {
+    // A verdict the failed engine wrote before its error must not stand in for
+    // the fallback's: the fallback has to write its own, or the review fails.
+    // Only verdict-producing phases: a repair phase receives VERDICT_FILE as the
+    // review input it must read, and a fallback needs it intact.
+    if (index > 0 && phase.verdict && variables.VERDICT_FILE) await rm(variables.VERDICT_FILE, { force: true });
+    try {
+      return await runAgentAttempt(phase, ctx, variables, agent, { fallbackTo: candidates[index + 1] ?? null });
+    } catch (error) {
+      const next = candidates[index + 1];
+      if (!error.usageLimit || !next || error.repositoryChanged || error.containerCleanupFailed) throw error;
+      ctx.exhaustedEngines.add(engineKey(agent));
+      ctx.network.clearUsageLimit();
+      // The limit is handled; a run that finishes on the fallback must not
+      // read as stalled on it in `status` or `watch`.
+      await ctx.state.record({ usageLimit: null });
+      const why = error.usageLimit.kind === 'unavailable' ? 'is unavailable' : 'hit its usage limit';
+      log(`  ⚠ ${describeAgent(agent)} ${why}; falling back to ${describeAgent(next)}`);
+      await tee(
+        ctx.state.logPath(phase.name),
+        `\n⚠ ${describeAgent(agent)} ${why} (${error.usageLimit.detail}); falling back to ${describeAgent(next)}\n`,
+      );
+    }
+  }
+  throw new Error(`${phase.name}: no engine left to run`);
+}
+
+async function runAgentAttempt(phase, ctx, variables, agent, { fallbackTo = null } = {}) {
   if (!ctx.dryRun) {
     const branchError = await checkoutBranchError(phase, ctx, variables.BRANCH);
     if (branchError) throw branchError;
@@ -895,7 +962,6 @@ async function runAgent(phase, ctx, variables) {
   const startedAt = new Date().toISOString();
   const started = performance.now();
   const inputSha = ctx.dryRun ? null : await ctx.git.revParse();
-  const agent = ctx.agentSettings[phase.name] ?? resolvePhaseAgent(ctx.config, phase);
   const engineOverride = ctx.engineOverrides[phase.name];
   const adapter = adapterFor(agent.name, ctx.config.adapters);
   const worktreeWrite = permissionLevel(phase.permissions) === PERMISSIONS.WRITE_WORKTREE;
@@ -946,11 +1012,20 @@ async function runAgent(phase, ctx, variables) {
         prompt = adapter.delegatePrompt?.(taskPrompt, agent.agent) ?? taskPrompt;
         agentStatus = 'unconfirmed';
       } else if (support === 'native') {
+        // opencode agents can live in opencode.json, which discovery does not
+        // read, so a miss there is advisory: pass --agent and let opencode decide.
         const missing =
           !Object.hasOwn(ctx.config.adapters ?? {}, agent.name) &&
-          ctx.agentDiagnostics.some((item) => item.phase === phase.name && item.code === 'agent-not-found');
-        agentStatus = missing ? 'unresolved' : 'native';
-        if (missing) delete commandAgent.agent;
+          ctx.agentDiagnostics.some(
+            (item) =>
+              item.phase === phase.name &&
+              item.code === 'agent-not-found' &&
+              item.engine === agent.name &&
+              item.agent === agent.agent,
+          );
+        const advisory = missing && agent.name === 'opencode';
+        agentStatus = missing ? (advisory ? 'unconfirmed' : 'unresolved') : 'native';
+        if (missing && !advisory) delete commandAgent.agent;
       } else {
         agentStatus = 'unsupported';
         runtimeWarnings.push(agentDiagnostic('agent-unsupported-engine', phase.name, agent.name, agent.agent));
@@ -1155,7 +1230,12 @@ async function runAgent(phase, ctx, variables) {
       await warn({ code, message: `refs changed outside this run during the phase (ignored): ${names}${more}` });
       warnings.push({ code, refs });
     }
-    if (commandError) commandError = networkError(ctx, phase.name, commandError);
+    // A usage limit or outage on an engine with a fallback left is not a stall:
+    // runAgent retries the phase on the next engine.
+    const usageLimit = commandError ? network.usageLimit() : null;
+    // A container that could not be cleaned up is a hard stop whatever else failed.
+    const fallingBack = Boolean(usageLimit && fallbackTo && !commandError?.containerCleanupFailed);
+    if (commandError && !fallingBack) commandError = networkError(ctx, phase.name, commandError);
     const manifest = manifestEntry(phase, ctx, {
       inputSha,
       outputSha,
@@ -1182,14 +1262,16 @@ async function runAgent(phase, ctx, variables) {
       ...(runnerCommit ? { runnerCommit } : {}),
       ...(commandError
         ? {
-            status: 'stalled',
+            status: fallingBack ? 'failed' : 'stalled',
             failure: {
               command,
               code: commandError.code ?? null,
               timedOut: Boolean(commandError.timedOut),
               ...(commandError.networkStall ? { reason: commandError.message } : {}),
               ...(engineFailure ? { engine: engineFailure } : {}),
+              ...(usageLimit ? { usageLimit: { kind: usageLimit.kind, detail: usageLimit.detail } } : {}),
             },
+            ...(fallingBack ? { fallback: engineRecord(fallbackTo) } : {}),
           }
         : {}),
       execution: execution.policy,
@@ -1204,7 +1286,7 @@ async function runAgent(phase, ctx, variables) {
     }
     if (commandError) {
       await recordManifest(ctx, manifest);
-      throw commandError;
+      throw usageLimit ? Object.assign(commandError, { usageLimit }) : commandError;
     }
 
     return {
@@ -1249,14 +1331,17 @@ export async function runLoop(options = {}) {
     // previous engine's model/effort. Carry them over only when the engine is
     // unchanged; --model/--effort below can still set them explicitly.
     const previousDefault = config.engines.default;
-    const base = args.engine === previousDefault.name ? previousDefault : { name: args.engine };
+    // An explicit engine choice means "run this one": drop the fallback chain.
+    const { fallbacks: _fallbacks, ...previousPrimary } = previousDefault;
+    const base = args.engine === previousDefault.name ? previousPrimary : { name: args.engine };
     config.engines.default = validateAgent({ ...base, name: args.engine }, config.adapters);
     dropStalePhaseEngineSettings(config, previousDefault);
   }
   if ((args.model || args.effort) && !args.overrideEngine) {
+    const { fallbacks: _fallbacks, ...primary } = config.engines.default;
     config.engines.default = validateAgent(
       {
-        ...config.engines.default,
+        ...primary,
         ...(args.model ? { model: args.model } : {}),
         ...(args.effort ? { effort: args.effort } : {}),
       },

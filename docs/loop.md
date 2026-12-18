@@ -36,7 +36,7 @@ By default, the runner asks before each phase. At the prompt, Enter or `y` runs 
   -n, --name <slug>       Explicit run identity/slug
   -b, --branch <name>     Branch to build on (default: <branchPrefix><name>)
       --base-branch <branch>  Base to branch from and PR against (default: baseBranch config)
-  -e, --engine <name>     Default engine: claude | codex | agy | gemini
+  -e, --engine <name>     Default engine: claude | codex | agy | gemini | opencode
   -m, --model <name>      Model for the default engine (overrides config; switching engines without it uses the new engine default)
       --effort <level>    Reasoning effort for the default engine (overrides config; ignored by engines without effort)
       --override-engine   With --resume and --engine, replace saved agent executables
@@ -84,7 +84,7 @@ Every `heartbeatMinutes` (default 10) it adds a heartbeat line. The timer restar
 
 `last:` is the most recent non-empty output line, with ANSI escapes removed and cut to 120 characters. During a network problem, the heartbeat instead shows how long the connection has been down and the latest network diagnostic, for example `network lost 8m ago (last: Reconnecting... waiting for network)`. `--heartbeat 0` (or `heartbeatMinutes: 0`) turns off the heartbeat. Quiet mode disables the TUI on a terminal and is ignored by `--dry-run`.
 
-Aloop reports each network incident once, as soon as the first diagnostic appears, in every output mode. Repeated diagnostics during the same incident stay silent. When the command resumes ordinary output on stdout, aloop reports the time to recovery, and a later diagnostic starts a new incident. For example:
+Aloop reports each network incident once, as soon as the first diagnostic appears, in every output mode. Repeated diagnostics during the same incident stay silent. Ordinary stdout output or a Codex model message on stderr signals recovery. Aloop reports the time to recovery, and a later diagnostic starts a new incident. For example:
 
 ```text
 [12:49] ⚠ network: codex lost its connection (Reconnecting... waiting for network). The run keeps waiting.
@@ -93,15 +93,17 @@ Aloop reports each network incident once, as soon as the first diagnostic appear
 
 These notices leave the running command and its configured retry policy in control. aloop doesn't retry or pause on a network problem.
 
-Only an engine's own diagnostics count, for network problems and usage limits alike. For Claude's JSON output, that means system, API error, and error events, and results that report an error. Assistant text and thinking are ignored. Lines from files, diffs, or command output that an agent prints or reads are ignored too, even when they quote a network error or a usage limit.
+For Codex, aloop recognizes network diagnostics by their line prefixes, including known diagnostics without an `ERROR` or `WARN` prefix. Generic DNS errors from commands run in the Codex sandbox do not raise an incident. The generic patterns still apply to sources such as setup and gate commands. For Claude's JSON output, aloop checks system, API error, and error events, and results that report an error. Usage-limit detection looks for each engine's own usage-limit messages.
 
-When Codex or Claude reports a usage limit, aloop prints one notice with the reset time the engine gave, if any:
+When Codex, Claude, or opencode reports a usage limit, aloop prints one notice with the reset time the engine gave, if any:
 
 ```text
 [15:01] ⚠ usage: codex hit its usage limit. It resets at 6:25 PM; resume the run after the reset.
 ```
 
-If the phase then fails, the stall reason names the usage limit rather than any network incident, for example `address failed: codex usage limit reached (...). Wait for the reset at 6:25 PM, then resume with: aloop --resume --name my-spec --from review`. aloop doesn't wait for the reset or switch engines itself.
+If the phase then fails, the stall reason names the usage limit rather than any network incident, for example `address failed: codex usage limit reached (...). Wait for the reset at 6:25 PM, then resume with: aloop --resume --name my-spec --from review`. aloop doesn't wait for the reset. It switches engines only when the phase lists [fallback engines](#fallback-engines).
+
+opencode can also report that its model or provider is unavailable, for example `Error: Free models unavailable` or a `provider.no-route` error event. aloop treats that as an outage. The stall reason says the model or provider is unavailable, not that a usage limit was reached.
 
 Precedence, highest first: `--no-quiet`; `--quiet` or `--heartbeat <min>` (which implies quiet); then the config's `quiet` and `heartbeatMinutes`. Both keys affect display only. They're left out of the run's configuration hash, so toggling them between a run and its `--resume` isn't a configuration change.
 
@@ -260,7 +262,7 @@ Optional runtime isolation is configured separately from phase permissions. See 
 
 ### Engines
 
-An `engines` entry can be an engine-name string, or a descriptor with optional `name`, `model`, `effort`, and `agent`. `default` must name an engine. Built-in phases with an agent include `implement`, `docs`, `review`, `address`, `evidence`, and `pr-description`. Enabled review roles add `review-security`, `review-api-compat`, and `review-test-quality`.
+An `engines` entry can be an engine-name string, a descriptor with optional `name`, `model`, `effort`, `agent`, and `fallbacks`, or a list of either (see [Fallback engines](#fallback-engines)). `default` must name an engine. Built-in phases with an agent include `implement`, `docs`, `review`, `address`, `evidence`, and `pr-description`. Enabled review roles add `review-security`, `review-api-compat`, and `review-test-quality`.
 
 Phase entries inherit from their base after command-line `--engine`, `--model`, and `--effort` changes have been applied to `default`:
 
@@ -283,7 +285,34 @@ Unknown `engines` keys fail config loading and list the active valid keys. Keys 
 | `codex`                 | `--model`       | `-c model_reasoning_effort=…` | `low`, `medium`, `high`, `xhigh`, `max`                                       |
 | `agy`                   | `--model`       | `--effort`                    | `low`, `medium`, `high`                                                       |
 | `gemini`                | `--model`       | none                          | none (the Gemini CLI has no effort flag, so a configured `effort` is ignored) |
+| `opencode`              | `--model`       | none                          | none; choose a variant in the model, such as `provider/model#high`            |
 | configured adapter name | adapter-defined | adapter-defined               | the adapter's `efforts`, or any value if omitted                              |
+
+<a id="fallback-engines"></a>
+
+#### Fallback engines
+
+A phase entry can list engines in order. The first is the primary; the rest are fallbacks:
+
+```js
+export default {
+  engines: {
+    default: 'claude',
+    implement: [
+      { name: 'opencode', model: 'opencode/big-pickle' },
+      { model: 'opencode/grok-code' },
+      { name: 'codex', effort: 'high' },
+    ],
+    review: { name: 'codex', fallbacks: ['claude'] },
+  },
+};
+```
+
+The list form and `fallbacks` mean the same thing. Each fallback inherits from the primary the way a phase entry inherits from its base. `{ model: 'opencode/grok-code' }` stays on opencode, while `{ name: 'codex', … }` starts clean.
+
+aloop tries a fallback only when an attempt fails and the engine reported a usage limit or a model or provider outage during that attempt. That covers Codex and Claude usage limits and opencode quota and availability errors. Any other failure stops the phase as before. The fallback starts on the worktree as the failed attempt left it, with the same prompt. The failed attempt stays in the manifest with status `failed`, its `usageLimit`, and the `fallback` engine that took over. The phase log and the run output each get a `falling back to …` line.
+
+An engine that hit a limit is skipped for the rest of the process, so later phases go straight to the next engine. `--resume` starts over with the full list. If every engine in the list is exhausted, the last one runs again, and its failure stalls the run as a single engine would. A command-line `--engine`, `--model` or `--effort` override of `default` drops the fallbacks configured for it, and `--resume --override-engine` drops the saved fallbacks of every phase it applies to. So does a phase entry that names a different engine or model without its own list.
 
 Running `review` on a different engine than `implement` is the main reason to use several CLIs. Different model families fail differently, so the reviewer's blind spots don't overlap with the implementer's.
 
@@ -295,21 +324,21 @@ An adapter renderer can expose `usage()`, returning numeric `tokens` and `cost`.
 
 Custom adapters can [declare named-agent support](agents.md#custom-adapters).
 
-An adapter is a small ES module object whose `command` function returns one process invocation. For example, an opencode-style setup:
+An adapter is a small ES module object whose `command` function returns one process invocation. For example:
 
 ```js
 export default {
   adapters: {
-    opencode: {
+    mycli: {
       command({ prompt, cwd, addDirs, permissions, artifactOnly, agent = {} }) {
         const writeAccess =
           permissions.includes('write-worktree') && !permissions.includes('read-only') && !artifactOnly;
-        // `--mode` is illustrative; use opencode's equivalent flags.
+        // `--mode` is illustrative; use mycli's equivalent flags.
         const args = ['run', prompt, '--dir', cwd, '--mode', writeAccess ? 'write' : 'plan'];
         if (agent.model) args.push('--model', agent.model);
         if (agent.effort) args.push('--effort', agent.effort);
         for (const dir of addDirs) args.push('--add-dir', dir);
-        return { command: 'opencode', args };
+        return { command: 'mycli', args };
       },
     },
     pi: {
@@ -324,13 +353,13 @@ export default {
     },
   },
   engines: {
-    default: { name: 'opencode', model: 'provider/model' },
+    default: { name: 'mycli', model: 'provider/model' },
     review: 'pi',
   },
 };
 ```
 
-**A custom engine must run fully non-interactively, and must be allowed to edit files and run shell commands. Put its auto-approve and writable-directory flags in `command`. Otherwise a phase can sit waiting for input until it times out.** The runner can't verify those vendor-specific flags. The built-ins use equivalent headless permissions: Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--dangerously-skip-permissions`, and Gemini `--approval-mode yolo` with `--skip-trust`.
+**A custom engine must run fully non-interactively, and must be allowed to edit files and run shell commands. Put its auto-approve and writable-directory flags in `command`. Otherwise a phase can sit waiting for input until it times out.** The runner can't verify those vendor-specific flags. The built-ins use equivalent headless permissions: Claude `--permission-mode auto`, Codex `--sandbox workspace-write`, agy `--dangerously-skip-permissions`, Gemini `--approval-mode yolo` with `--skip-trust`, and opencode `run --auto`.
 
 The verdict contract is still file-based. The engine only has to run the prompt and write the files it asks for. A resumed run re-reads adapters from `loop.config.mjs`, so that config must still define any custom adapter the saved engine settings use.
 
@@ -669,6 +698,16 @@ aloop --preset work-item --task-file ./work-items/example.md
 ```
 
 At run time the preset activates the packaged prompt overrides without copying them into `.loop/prompts/`. Project prompt files still win, file by file. `aloop init --preset work-item` is still useful for an editable copy of the sample config and prompts. The preset assumes task files live in a separate repository and that another workflow commits their updates. Use its configuration only if its branch, engine, phase, and gate settings fit your project.
+
+### Maintenance-bot preset
+
+For unattended maintenance runs that end in a draft pull request, such as coverage gaps, slow or flaky tests, or dead code, use `presets/maintenance-bot/`. Its prompts let the agent read and run anything but change only what the task allows. The agent observes behaviour before asserting it, sorts gate failures before repairing them, and stops with a typed `BLOCKED: <rules|environment|gate-check|task>: <reason>` line under the task file's `## Changelog`. The reviewer blocks only on evidence: a broken acceptance criterion, a named CI or test failure, or a demonstrated bug whose fix the task permits. The sample `loop.config.mjs` uses an engine fallback list and has no docs phase.
+
+```sh
+aloop --preset maintenance-bot --task-file ./tasks/coverage-gap.md
+```
+
+Put the task's limits, such as which paths may change and what the gate rejects, under **Review Blockers** and **Acceptance Criteria** in the task file.
 
 ## Isolation and state
 

@@ -88,7 +88,7 @@ const OPTION_BLOCKS = {
     '      --initial           Emit a snapshot of existing runs',
   ],
   init: [
-    '      --preset <name>     Seed init from a bundled preset (e.g. work-item)',
+    '      --preset <name>     Seed init from a bundled preset (work-item, maintenance-bot)',
     '      --force             Overwrite existing scaffold files',
   ],
   help: ['  -a, --all               List commands and guides', '  -g, --guides            List guides only'],
@@ -98,7 +98,7 @@ const OPTION_BLOCKS = {
     '  -n, --name <slug>       Explicit run identity/slug',
     '  -b, --branch <name>     Branch to build on (default: <branchPrefix><name>)',
     '      --base-branch <branch>  Base to branch from and PR against (default: baseBranch config)',
-    '  -e, --engine <name>     Default engine: claude | codex | agy | gemini',
+    '  -e, --engine <name>     Default engine: claude | codex | agy | gemini | opencode',
     '  -m, --model <name>      Model for the default engine (overrides config; switching engines without it uses the new engine default)',
     '      --effort <level>    Reasoning effort for the default engine (overrides config; ignored by engines without effort)',
     '      --override-engine   With --resume and --engine, replace saved agent executables',

@@ -259,6 +259,28 @@ test('CLI listings accept plugin definitions but exclude background sessions; ag
   assert.equal((await resolveAgentDefinition('specialist', { engine: 'agy', repoRoot: root, homeDir })).path, path);
 });
 
+test('opencode agents resolve from its folders, and its built-in agents need no definition', async (t) => {
+  const { root, homeDir, put } = await fixture(t);
+  const project = await put('.opencode/agents/specialist.md');
+  assert.equal(
+    (await resolveAgentDefinition('specialist', { engine: 'opencode', repoRoot: root, homeDir, support: 'native' }))
+      .path,
+    project,
+  );
+  const global = await put('home/.config/opencode/agent/reviewer.md', 'Review carefully.\n');
+  assert.equal(
+    (await resolveAgentDefinition('reviewer', { engine: 'opencode', repoRoot: root, homeDir, support: 'native' })).path,
+    global,
+  );
+  const cfg = await config(root, 'opencode', { engines: { default: { name: 'opencode', agent: 'plan' } } });
+  const results = await diagnoseAgents(cfg, {
+    repoRoot: root,
+    homeDir,
+    commandRunner: async () => assert.fail('opencode has no agent listing command'),
+  });
+  assert.equal(results[0].code, 'agent-ok');
+});
+
 test('every diagnostic has an actionable hint and a documented anchor', async () => {
   const guide = await readFile(new URL('../docs/agents.md', import.meta.url), 'utf8');
   for (const code of agentDiagnosticCodes) {

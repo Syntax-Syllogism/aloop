@@ -25,7 +25,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from './command.mjs';
-import { summarizeClaudeResult } from './failure.mjs';
+import { boundedText, RESULT_TEXT_LIMIT, summarizeClaudeResult } from './failure.mjs';
 
 /** Fields worth showing for a tool call, most specific first. */
 const toolSummaryFields = ['command', 'file_path', 'pattern', 'path', 'url', 'description', 'prompt'];
@@ -242,6 +242,92 @@ export function renderGeminiEvent(event) {
     return `  ✓ done${calls}${seconds}\n`;
   }
   return '';
+}
+
+/**
+ * Summarize an opencode tool call's input. Its built-in tools take
+ * `command`, `filePath`, `pattern`, `path`, `url`; anything else falls back to
+ * the first string value, the same shape as the agy and Gemini summarizers.
+ */
+function summarizeOpencodeInput(input) {
+  if (!input || typeof input !== 'object') return '';
+  const known = summarizeToolInput(input);
+  if (known) return known;
+  if (typeof input.filePath === 'string' && input.filePath.trim()) return condense(input.filePath);
+  for (const value of Object.values(input)) {
+    if (typeof value === 'string' && value.trim()) return condense(value);
+  }
+  return '';
+}
+
+/**
+ * Turn one opencode `run --format json` event into the line a watching human
+ * wants.
+ *
+ * opencode tags each event with `type`: `step_start` and `step_finish` bracket
+ * one model turn (the finish carries its token counts and cost), `text` holds
+ * a whole assistant text part, `tool_use` a finished tool call with its input
+ * and status, and `error` a session error such as an exhausted free tier or a
+ * provider with no route. Successful tool output is left out, as in the other
+ * renderers; an unrecognized shape renders as nothing.
+ */
+export function renderOpencodeEvent(event) {
+  const part = event.part ?? {};
+  if (event.type === 'text') {
+    const text = typeof part.text === 'string' ? part.text.trimEnd() : '';
+    return text ? `${text}\n` : '';
+  }
+  if (event.type === 'reasoning') return '  \u00b7 thinking\n';
+  if (event.type === 'tool_use') {
+    const state = part.state ?? {};
+    const detail = summarizeOpencodeInput(state.input);
+    const call = `  \u2192 ${part.tool ?? 'tool'}${detail ? ` ${detail}` : ''}\n`;
+    if (state.status !== 'error') return call;
+    return `${call}  \u2717 ${condense(String(state.error ?? state.output ?? 'tool call failed'), 160)}\n`;
+  }
+  if (event.type === 'error') return `  \u2717 ${condense(opencodeErrorMessage(event), 160)}\n`;
+  return '';
+}
+
+function opencodeErrorMessage(event) {
+  const error = event.error ?? {};
+  const message = error.message ?? error.data?.message ?? error.name ?? error.type ?? 'error';
+  const kind = error.type ?? error.name;
+  return kind && kind !== message ? `${kind}: ${message}` : String(message);
+}
+
+/** Condense an opencode `error` event for the manifest; null for any other event. */
+export function summarizeOpencodeError(event) {
+  if (!event || typeof event !== 'object' || event.type !== 'error') return null;
+  return { isError: true, result: boundedText(opencodeErrorMessage(event), RESULT_TEXT_LIMIT) };
+}
+
+/**
+ * opencode reports usage per model turn (`step_finish`), not once at the end,
+ * so the phase total is the sum of every turn's tokens and cost.
+ */
+function createOpencodeRenderer() {
+  const renderer = createJsonlRenderer(
+    (event) => {
+      if (event.type === 'step_finish') {
+        const tokens = event.part?.tokens ?? {};
+        const turn = ['input', 'output', 'reasoning']
+          .map((field) => Number(tokens[field]))
+          .filter(Number.isFinite)
+          .reduce((sum, value) => sum + value, 0);
+        if (turn || Number.isFinite(event.part?.cost)) {
+          total = {
+            tokens: (total?.tokens ?? 0) + turn,
+            cost: (total?.cost ?? 0) + (Number.isFinite(event.part?.cost) ? event.part.cost : 0),
+          };
+        }
+      }
+      return renderOpencodeEvent(event);
+    },
+    { summarizeResult: summarizeOpencodeError },
+  );
+  let total = null;
+  return { ...renderer, usage: () => total };
 }
 
 /**
@@ -506,7 +592,43 @@ const geminiAdapter = {
   },
 };
 
-const adapters = { claude: claudeAdapter, codex: codexAdapter, agy: agyAdapter, gemini: geminiAdapter };
+/** @type {Adapter} */
+const opencodeAdapter = {
+  name: 'opencode',
+  agentSupport: 'native',
+  version: cliVersion('opencode'),
+  // opencode picks reasoning effort through a model variant
+  // (`provider/model#variant`), not a flag, so this adapter declares no
+  // `efforts`; put the variant in `model` instead.
+  command({ prompt, permissions, artifactOnly = false, agent = /** @type {import('./types.js').Agent} */ ({}) }) {
+    // `--auto` approves every permission the agent config does not explicitly
+    // deny: headless `run` has nobody to answer a prompt, so an `ask` would
+    // otherwise end the turn — the same reason the claude adapter uses `auto`.
+    // A read-only phase without a named agent runs opencode's built-in `plan`
+    // agent, which denies file edits.
+    //
+    // `--format json` streams one event per part, which `createRenderer` turns
+    // into readable lines; the default format is styled for a terminal.
+    // `--standalone` runs a private server for this invocation so parallel
+    // phases never share a background service, and `--archived` keeps the
+    // session out of the user's session list.
+    const canWrite = permissionLevel(permissions) === PERMISSIONS.WRITE_WORKTREE || artifactOnly;
+    const args = ['run', '--format', 'json', '--auto', '--standalone', '--archived'];
+    const agentName = agent.agent ?? (canWrite ? null : 'plan');
+    if (agentName) args.push('--agent', agentName);
+    if (agent.model) args.push('--model', agent.model);
+    return promptOverStdin('opencode', args, prompt);
+  },
+  createRenderer: createOpencodeRenderer,
+};
+
+const adapters = {
+  claude: claudeAdapter,
+  codex: codexAdapter,
+  agy: agyAdapter,
+  gemini: geminiAdapter,
+  opencode: opencodeAdapter,
+};
 
 function validateConfiguredAdapter(name, adapter) {
   if (!adapter || typeof adapter !== 'object' || Array.isArray(adapter) || typeof adapter.command !== 'function') {
@@ -557,6 +679,7 @@ export function validateAgent(agent, customAdapters = {}) {
       `Engine "${agent.name}" does not support effort "${agent.effort}"; expected one of ${adapter.efforts.join(', ')}.`,
     );
   }
+  for (const fallback of agent.fallbacks ?? []) validateAgent(fallback, customAdapters);
   return agent;
 }
 
@@ -565,6 +688,12 @@ export function validateAgent(agent, customAdapters = {}) {
  * descriptor. A different engine deliberately starts clean because model and
  * effort values are vendor-specific.
  *
+ * Fallbacks follow the model they back up: an entry that keeps the base's
+ * engine and model inherits the base's fallbacks, while one that names another
+ * engine or model drops them unless it lists its own. Each fallback is then
+ * resolved against the primary the same way a phase entry is resolved against
+ * the default, so `{ model: 'b' }` means "the same engine, model b".
+ *
  * @param {Partial<Engine> | string | undefined} entry
  * @param {Engine} base
  * @param {Record<string, Adapter>} [customAdapters]
@@ -572,13 +701,43 @@ export function validateAgent(agent, customAdapters = {}) {
  */
 export function resolveEngine(entry, base, customAdapters = {}) {
   const override = typeof entry === 'string' ? { name: entry } : (entry ?? {});
-  const resolved = !override.name || override.name === base.name ? { ...base, ...override } : override;
+  const sameEngine = !override.name || override.name === base.name;
+  const resolved = sameEngine ? { ...base, ...override } : { ...override };
+  if (!Object.hasOwn(override, 'fallbacks') && (!sameEngine || override.model !== undefined)) {
+    delete resolved.fallbacks;
+  }
   const support = adapterFor(resolved.name, customAdapters).agentSupport;
   if (resolved.agent && (support === 'native' || support === 'delegate')) {
     if (override.model === undefined) delete resolved.model;
     if (override.effort === undefined) delete resolved.effort;
   }
-  return validateAgent(/** @type {Engine} */ (resolved), customAdapters);
+  const { fallbacks, ...primary } = resolved;
+  validateAgent(/** @type {Engine} */ (primary), customAdapters);
+  if (!fallbacks?.length) return /** @type {Engine} */ (primary);
+  return /** @type {Engine} */ ({
+    ...primary,
+    fallbacks: fallbacks.map((fallback) => {
+      const { fallbacks: _nested, ...flat } = typeof fallback === 'string' ? { name: fallback } : fallback;
+      return resolveEngine(flat, /** @type {Engine} */ (primary), customAdapters);
+    }),
+  });
+}
+
+/**
+ * The engines a phase may run on, in order: the primary, then each fallback.
+ * Every descriptor in the chain is flat (no `fallbacks` of its own).
+ *
+ * @param {Engine} agent
+ * @returns {Engine[]}
+ */
+export function engineChain(agent) {
+  const { fallbacks = [], ...primary } = agent;
+  return [primary, ...fallbacks];
+}
+
+/** A stable identity for one engine/model pairing, for exhaustion tracking. */
+export function engineKey(agent) {
+  return `${agent.name}\u0000${agent.model ?? ''}`;
 }
 
 /** Resolve an agent descriptor: per-phase override, else the default. */
@@ -591,7 +750,10 @@ export function agentForPhase(config, phaseName) {
 /** @param {Config} config @param {PhaseDescriptor} phase @returns {Engine} */
 export function resolvePhaseAgent(config, phase) {
   const base = phase.reviewGroup ? { ...agentForPhase(config, phase.reviewGroup) } : config.engines.default;
-  if (phase.reviewGroup) delete base.agent;
+  if (phase.reviewGroup) {
+    delete base.agent;
+    if (base.fallbacks) base.fallbacks = base.fallbacks.map(({ agent: _agent, ...fallback }) => fallback);
+  }
   return resolveEngine(config.engines[phase.name], base, config.adapters);
 }
 

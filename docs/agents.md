@@ -34,13 +34,14 @@ Run `aloop doctor` before starting. Agent warnings are advisory and do not fail 
 
 ## Engine support
 
-| Engine | Mechanism                   | Instructions                  | Model                               | Tool limits     | Confirmation                   |
-| ------ | --------------------------- | ----------------------------- | ----------------------------------- | --------------- | ------------------------------ |
-| claude | `--agent <name>`            | Native                        | Agent, unless explicitly overridden | Native          | Native selection               |
-| agy    | `--agent <name>`            | Native                        | Agent, unless explicitly overridden | Native          | Native selection               |
-| gemini | `@name` delegation preamble | Subagent                      | Subagent definition                 | Subagent        | Best effort stream observation |
-| codex  | Inline Markdown body        | Always included when resolved | aloop config                        | Ignored         | Body included                  |
-| Custom | Declared by adapter         | Depends on mode               | Depends on mode                     | Depends on mode | Depends on mode                |
+| Engine   | Mechanism                   | Instructions                  | Model                               | Tool limits     | Confirmation                   |
+| -------- | --------------------------- | ----------------------------- | ----------------------------------- | --------------- | ------------------------------ |
+| claude   | `--agent <name>`            | Native                        | Agent, unless explicitly overridden | Native          | Native selection               |
+| agy      | `--agent <name>`            | Native                        | Agent, unless explicitly overridden | Native          | Native selection               |
+| gemini   | `@name` delegation preamble | Subagent                      | Subagent definition                 | Subagent        | Best effort stream observation |
+| opencode | `--agent <name>`            | Native                        | Agent, unless explicitly overridden | Native          | Native selection               |
+| codex    | Inline Markdown body        | Always included when resolved | aloop config                        | Ignored         | Body included                  |
+| Custom   | Declared by adapter         | Depends on mode               | Depends on mode                     | Depends on mode | Depends on mode                |
 
 An unsupported adapter runs without the agent and records `unsupported`.
 
@@ -53,6 +54,11 @@ Claude uses `.claude/agents/*.md` and `~/.claude/agents/*.md`.
 and `~/.gemini/agents/*.md`. Both use Markdown with YAML frontmatter.
 [agy](https://www.agy.dev/docs/cli/commands/agents/) uses
 `.agents/agents/<name>/agent.md` or `~/.gemini/config/agents/<name>/agent.md`.
+opencode uses `.opencode/agents/*.md` (or `.opencode/agent/`) and `~/.config/opencode/agents/*.md`
+(or `agent/`). Its built-in `build`, `plan`, `general`, and `explore` agents need no definition.
+Agents defined only in `opencode.json` are not seen by `aloop doctor`, which then warns `agent-not-found`;
+the run still passes `--agent` to opencode. A read-only phase with no agent runs opencode's `plan` agent,
+which cannot edit files.
 Plugin definitions can live elsewhere: a successful CLI definition listing can establish
 existence even when aloop cannot inspect its location or tools. Listing failure or timeout
 falls back to file lookup. Some Claude versions list background sessions instead of definitions;
