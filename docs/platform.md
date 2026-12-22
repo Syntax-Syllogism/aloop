@@ -89,11 +89,11 @@ If aloop can't read its own identity, it refuses to take a new run lock. If the 
 
 ## Verification
 
-`test/platform.test.mjs` covers the platform seams, and `test/loop.test.mjs` covers the structured and per-platform command model. `.github/workflows/ci.yml` runs four jobs:
+`test/platform.test.mjs` covers the platform seams, and `test/loop-config.test.mjs` covers the structured and per-platform command model. `.github/workflows/ci.yml` runs four jobs:
 
 - `ci` runs on Linux. It runs the type check, the full suite, the quarantined tests as a non-blocking step, and the scripted CLI scenarios (`node test/e2e/run.mjs --scenario all`). It doesn't run on Windows.
 - `windows-native` runs under `pwsh`. It removes every `PATH` entry that contains `sh.exe`, asserts that `sh` is no longer resolvable, then runs the full suite, the quarantined tests as a non-blocking step, and the scripted CLI scenarios (`--scenario all`) with no POSIX shell on `PATH`. This is the only job that covers Windows. The scenario harness builds its `git.exe` and `gh.exe` stubs as executables on this path; see [Windows stubs](self-evidence.md#windows-stubs). When a scenario step fails, CI uploads its `--out` evidence directory along with the retained fixtures' CLI output and run state.
 - `public-tree` runs `.github/scripts/check-public-tree.mjs` against the public release tree.
-- `hermetic-linux` builds a small Alpine image with Git, sets `ALOOP_HERMETIC_RUNTIME=docker` and `ALOOP_HERMETIC_IMAGE`, and runs the "real hermetic runtime" test in `test/loop.test.mjs`.
+- `hermetic-linux` builds a small Alpine image with Git, sets `ALOOP_HERMETIC_RUNTIME=docker` and `ALOOP_HERMETIC_IMAGE`, and runs the "real hermetic runtime" test in `test/loop-hermetic.test.mjs`.
 
 POSIX-only integration fixtures (bash-syntax gate and setup strings) run only in the Ubuntu full suite, because the Windows jobs run subsets.

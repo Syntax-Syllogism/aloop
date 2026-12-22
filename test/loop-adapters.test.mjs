@@ -1,6 +1,6 @@
 import './fast-process-identity.mjs';
 import { stubCommand, realGit } from './stub-command.mjs';
-import { appendFile, mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -27,7 +27,7 @@ import {
   renderPrompt,
   resolvePresetPromptDir,
 } from '../src/prompts.mjs';
-import { parseVerdict, formatFindings } from '../src/verdict.mjs';
+import { parseVerdict, formatFindings, readVerdict } from '../src/verdict.mjs';
 import { hashConfig, hashText } from '../src/manifest.mjs';
 import { computeAggregateMetrics, computeRunMetrics } from '../src/metrics.mjs';
 import {
@@ -591,6 +591,29 @@ test('maintenance-bot preset prompts use only placeholders their phase supplies'
     for (const name of placeholders(await readFile(join(promptDir, file), 'utf8'))) {
       assert.ok(runWide.has(name) || supplied.has(name), `${file} uses {{${name}}}, which its phase does not supply`);
     }
+  }
+});
+
+test('readVerdict names the file and shows its start when the JSON is invalid', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'aloop-verdict-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'verdict-round-1.json');
+  const body = '{\n  \\"verdict\\": \\"APPROVED\\"\n}\n';
+  await writeFile(path, body);
+  await assert.rejects(readVerdict(path), (/** @type {Error} */ error) => {
+    assert.match(error.message, /not valid JSON/);
+    assert.ok(error.message.includes(path));
+    assert.ok(error.message.includes(`starts with ${JSON.stringify(body)}`));
+    return true;
+  });
+  await assert.rejects(readVerdict(join(dir, 'missing.json')), /did not write a verdict/);
+});
+
+test('review prompts tell the reviewer how to write the verdict file safely', async () => {
+  for (const file of ['prompts/review.md', 'presets/work-item/prompts/review.md']) {
+    const text = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.match(text, /single\s+quoted heredoc/, file);
+    assert.match(text, /python -c/, file);
   }
 });
 

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -47,6 +47,71 @@ for (const suffix of mode === 'multiple' ? ['', '-additional'] : ['']) {
 }
 if (mode === 'failed') process.exitCode = 1;
 `;
+function agentSh(runDir, selectionAttempts, plan) {
+  const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    'kind=$1',
+    'permissions=${2:-}',
+    `run=${q(runDir)}`,
+    `selectionAttempts=${q(selectionAttempts)}`,
+    `plan=${q(plan)}`,
+    'prompt=$(cat)',
+    'if [ "$kind" = "review" ]; then',
+    '  printf \'{"verdict":"APPROVED"}\' > "$run/verdict-round-1.json"',
+    'elif [ "$kind" = "selection" ]; then',
+    '  if [ "$permissions" != "read-only" ]; then echo "selection prompt or permissions missing" >&2; exit 1; fi',
+    '  case "$prompt" in *"Run relevant smoke scenarios."*) ;; *) echo "selection prompt or permissions missing" >&2; exit 1;; esac',
+    '  case "$prompt" in *"Exercise smoke"*) ;; *) echo "selection prompt or permissions missing" >&2; exit 1;; esac',
+    '  printf \'selection\\n\' >> "$selectionAttempts"',
+    '  if [ "$plan" = "agent-failure" ]; then exit 1; fi',
+    '  if [ "$plan" = "malformed" ]; then printf \'bad JSON\' > "$run/evidence-plan.json"',
+    '  elif [ "$plan" = "empty" ]; then',
+    '    printf \'{"selected":[],"skipped":[{"name":"smoke","reason":"Docs only"},{"name":"upgrade","reason":"Docs only"}],"reason":"Docs only"}\' > "$run/evidence-plan.json"',
+    '  elif [ "$plan" = "incomplete" ]; then',
+    '    printf \'{"selected":[{"name":"smoke","reason":"Task requests smoke coverage"}],"skipped":[]}\' > "$run/evidence-plan.json"',
+    '  else',
+    '    printf \'{"selected":[{"name":"smoke","reason":"Task requests smoke coverage"},{"name":"upgrade","reason":"Task requests smoke coverage"}],"skipped":[]}\' > "$run/evidence-plan.json"',
+    '  fi',
+    'else',
+    '  printf \'Title: Evidence fixture\\n\\nFixture description.\\n\' > "$run/pr.md"',
+    'fi',
+    '',
+  ].join('\n');
+}
+
+function providerSh(nodePath, providerMjs) {
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    'mode=${1:-}',
+    'if [ -z "${ALOOP_APPROVED_SHA:-}" ] || [ "$PWD" != "$ALOOP_WORKTREE" ] || [ -z "${ALOOP_RUN_DIR:-}" ] || [ -z "${ALOOP_TASK_FILE:-}" ]; then',
+    '  echo "bad evidence environment" >&2; exit 1',
+    'fi',
+    'case "${ALOOP_EVIDENCE_ORG:-}" in */test-evidence) ;; *) echo "bad evidence environment" >&2; exit 1;; esac',
+    'if [ "$(git rev-parse HEAD)" != "$ALOOP_APPROVED_SHA" ] || [ -n "$(git status --porcelain)" ]; then',
+    '  echo "bad evidence environment" >&2; exit 1',
+    'fi',
+    'if [ "$mode" = "missing" ]; then exit 0; fi',
+    'if [ "$mode" = "outside" ]; then printf \'provider should never change this file\' > app.txt; fi',
+    `if [ "$mode" = "encoded" ]; then exec '${nodePath.replace(/'/g, "'\\''")}' '${providerMjs.replace(/'/g, "'\\''")}' "$mode"; fi`,
+    'outcome=passed',
+    'if [ "$mode" = "failed" ]; then outcome=failed; fi',
+    'time=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")',
+    'write_summary() {',
+    '  d="$ALOOP_EVIDENCE_OUT/$ALOOP_EVIDENCE_SCENARIO$1"',
+    '  mkdir -p "$d"',
+    '  printf \'{"scenario":"%s","startedAt":"%s","finishedAt":"%s","commit":"%s","dirty":false,"outcome":"%s","checks":[]}\' "$ALOOP_EVIDENCE_SCENARIO" "$time" "$time" "$ALOOP_APPROVED_SHA" "$outcome" > "$d/summary.json"',
+    '  printf \'\\000\\377\\000\\200\' > "$d/artifact.bin"',
+    '}',
+    'write_summary ""',
+    'if [ "$mode" = "multiple" ]; then write_summary "-additional"; fi',
+    'if [ "$mode" = "failed" ]; then exit 1; fi',
+    'exit 0',
+    '',
+  ].join('\n');
+}
 
 export async function pipelineFixture(
   t,
@@ -61,22 +126,35 @@ export async function pipelineFixture(
   const selectionAttempts = join(sandbox, 'selections');
   const git = new GitFacade(root);
   const names = ['smoke', 'upgrade'];
+  const useShell = process.platform !== 'win32';
   const catalog = Object.fromEntries(
     names.map((name, index) => [
       name,
-      { description: `Exercise ${name}`, command: { argv: [process.execPath, 'provider.mjs', modes[index]] } },
+      {
+        description: `Exercise ${name}`,
+        command: {
+          argv: useShell ? ['sh', 'provider.sh', modes[index]] : [process.execPath, 'provider.mjs', modes[index]],
+        },
+      },
     ]),
   );
-  await new GitFacade(sandbox).run(['init', '-b', 'master', root]);
-  await new GitFacade(sandbox).run(['init', '--bare', remote]);
-  await git.run(['config', 'user.email', 'evidence@example.test']);
-  await git.run(['config', 'user.name', 'Evidence fixture']);
-  await git.run(['config', 'core.autocrlf', 'false']);
+  await Promise.all([
+    new GitFacade(sandbox).run(['init', '-b', 'master', root]),
+    new GitFacade(sandbox).run(['init', '--bare', remote]),
+  ]);
+  await appendFile(
+    join(root, '.git', 'config'),
+    '[user]\n\temail = evidence@example.test\n\tname = Evidence fixture\n[core]\n\tautocrlf = false\n',
+  );
   await git.run(['remote', 'add', 'origin', remote]);
-  await writeFile(join(root, '.gitignore'), '.loop/\n');
-  await writeFile(join(root, 'app.txt'), 'approved code\n');
-  await writeFile(join(root, 'provider.mjs'), provider);
-  await writeFile(taskFile, '# Fixture\n\n## Evidence\n\nRun relevant smoke scenarios.\n\n## Changelog\n');
+  await Promise.all([
+    writeFile(join(root, '.gitignore'), '.loop/\n'),
+    writeFile(join(root, 'app.txt'), 'approved code\n'),
+    writeFile(join(root, 'provider.mjs'), provider),
+    writeFile(join(root, 'provider.sh'), providerSh(process.execPath, 'provider.mjs')),
+    writeFile(join(sandbox, 'agent.sh'), agentSh(runDir, selectionAttempts, plan)),
+    writeFile(taskFile, '# Fixture\n\n## Evidence\n\nRun relevant smoke scenarios.\n\n## Changelog\n'),
+  ]);
   const agent = `
 const fs = require('node:fs');
 const { join } = require('node:path');
@@ -120,14 +198,18 @@ async function writePR({ body, base, remote, branch }) {
 }
 export default {
   phases: ['gate', 'review', 'evidence', 'pr-description', 'publish'],
-  gate: [{ argv: [process.execPath, '--version'] }],
+  gate: [{ argv: ${JSON.stringify(useShell ? ['sh', '-c', 'echo ok'] : [process.execPath, '--version'])} }],
   worktreeRoot: ${JSON.stringify(join(sandbox, 'trees'))},
   evidence: ${JSON.stringify({ dir, scenarios: catalog, resources: { org: '~/test-evidence' } })},
   engines: { default: 'fake' },
   adapters: { fake: { command({ prompt, permissions }) {
     const kind = prompt.includes('Select evidence scenarios') ? 'selection' :
       prompt.includes('senior developer') ? 'review' : 'description';
-    return { command: process.execPath, args: ['-e', ${JSON.stringify(agent)}, kind, permissions.join(',')], input: prompt };
+    return ${
+      useShell
+        ? `{ command: 'sh', args: [${JSON.stringify(join(sandbox, 'agent.sh'))}, kind, permissions.join(',')], input: prompt };`
+        : `{ command: process.execPath, args: ['-e', ${JSON.stringify(agent)}, kind, permissions.join(',')], input: prompt };`
+    }
   } } },
   publish: { backend: {
     precheck() {},

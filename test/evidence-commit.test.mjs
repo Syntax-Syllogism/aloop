@@ -7,6 +7,7 @@ import { GitFacade } from '../src/git.mjs';
 import { pipelineFixture } from './evidence-fixtures.mjs';
 
 test('commit mode publishes one scoped commit and resume reruns from the approved SHA', async (t) => {
+  // Uses the shared fixture; shell-backed fake commands on Unix cut subprocess overhead.
   const fixture = await pipelineFixture(t, { dir: 'docs/evidence', modes: ['multiple', 'passed'] });
   const run = await fixture.run();
   assert.equal(run.stalled, null);

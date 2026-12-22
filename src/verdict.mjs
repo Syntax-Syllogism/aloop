@@ -96,7 +96,13 @@ export async function readVerdict(path) {
     }
     throw error;
   }
-  return parseVerdict(text);
+  try {
+    return parseVerdict(text);
+  } catch (error) {
+    if (!error.message.startsWith('Verdict file is not valid JSON')) throw error;
+    // Show what was written so a quoting mistake is visible without digging up the file.
+    throw new Error(`${error.message} (${path} starts with ${JSON.stringify(text.slice(0, 80))})`);
+  }
 }
 
 /** @param {{ reviewer: string, verdict: Verdict }[]} results @returns {Verdict} */

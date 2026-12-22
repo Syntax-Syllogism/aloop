@@ -9,7 +9,6 @@ on:
     branches: [release]
 
 permissions:
-  id-token: write
   contents: read
 
 concurrency:
@@ -17,24 +16,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish npm package
+  build:
+    name: Build npm package
     # The release branch is pushed to both the private origin and the public
     # mirror, so without this guard the private repository also tries to
     # publish and fails on every release — it has no trusted-publisher claim,
     # and the version has already been taken by the mirror's successful run.
     if: github.repository == 'Syntax-Syllogism/aloop'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
 
       - name: Install dependencies
@@ -49,5 +52,57 @@ jobs:
       - name: Test
         run: npm run test
 
+      - name: Pack tarball
+        id: pack
+        run: |
+          npm pack
+          set -- *.tgz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "::error::Expected exactly one tarball, found $#"
+            exit 1
+          fi
+          echo "tarball=$1" >> "$GITHUB_OUTPUT"
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish npm package
+    needs: build
+    if: github.repository == 'Syntax-Syllogism/aloop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Download tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Activate a clean npm via corepack
+        run: |
+          corepack enable npm
+          corepack prepare npm@11.21.2 --activate
+          actual="$(npm --version)"
+          echo "npm version: $actual"
+          if [ "$actual" != "11.21.2" ]; then
+            echo "Expected npm 11.21.2, got $actual" >&2
+            exit 1
+          fi
+
       - name: Publish to npm
-        run: npm publish --access public --provenance
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: npm publish "./$TARBALL" --access public --provenance --ignore-scripts

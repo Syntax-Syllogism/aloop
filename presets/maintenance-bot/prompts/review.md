@@ -54,7 +54,10 @@ Write your prose review to `{{REVIEW_FILE}}`. If `{{REVIEW_TASK_FILE}}` names a
 task file, also append a dated entry under its `## Code Review` section. Keep
 it short: verdict, blockers with evidence, then nits.
 
-Write this JSON to `{{VERDICT_FILE}}`. The loop reads only this file.
+Write this JSON to `{{VERDICT_FILE}}`. The loop reads only this file. Write it
+with your file-editing tool or a single quoted heredoc (`cat > file <<'EOF'`),
+not an escaped `python -c` or shell string, then read it back and confirm it
+parses.
 
 ```json
 {

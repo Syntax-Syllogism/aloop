@@ -1338,6 +1338,8 @@ test('watch compact honors the run filter and waits for a status change after it
     '--timeout',
     '10s',
   ]);
+  // Keep the parser check above, but shorten the poll delay so the status change is observed without a full second wait.
+  args.intervalMs = 10;
   const output = [];
   const controller = new AbortController();
   t.after(async () => {

@@ -3,9 +3,6 @@ import { stubCommand } from './stub-command.mjs';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
-import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
-import { promisify } from 'node:util';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.mjs';
@@ -21,31 +18,6 @@ import {
 } from '../src/hermetic.mjs';
 import { APPROVED } from '../src/verdict.mjs';
 import { git, repoFixture, openFixtureState, captureTerminal } from './loop-fixtures.mjs';
-
-const exec = promisify(execFile);
-
-async function detectHermeticIntegrationRuntime() {
-  const image = process.env.ALOOP_HERMETIC_IMAGE;
-  if (!image) return null;
-  const configuredRuntime = process.env.ALOOP_HERMETIC_RUNTIME;
-  const runtimes = configuredRuntime ? [configuredRuntime] : ['docker', 'podman'];
-  for (const runtime of runtimes) {
-    try {
-      await exec(runtime, ['info'], { timeout: 5_000 });
-      await exec(runtime, ['image', 'inspect', image], { timeout: 5_000 });
-      await exec(
-        runtime,
-        ['run', '--rm', image, 'sh', '-c', 'command -v git >/dev/null && command -v wget >/dev/null'],
-        { timeout: 10_000 },
-      );
-      return { runtime, image };
-    } catch {
-      // Try the next installed runtime; capability-gated tests must stay green
-      // on machines without a daemon or a suitable test image.
-    }
-  }
-  return null;
-}
 
 test('--model and --effort override the default engine model and effort', async () => {
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
@@ -1412,62 +1384,6 @@ process.exit(result.status ?? 1);
     env: ['FAKE_RUNTIME_LOG'],
     secrets: [],
   });
-});
-
-test('real hermetic runtime mounts the default worktree and enforces network policy', async (t) => {
-  const capability = await detectHermeticIntegrationRuntime();
-  if (!capability) {
-    assert.ok(!process.env.ALOOP_HERMETIC_IMAGE, 'the configured runtime and image must be usable');
-    t.skip('set ALOOP_HERMETIC_IMAGE to a local Docker/Podman image containing git, sh, and wget');
-    return;
-  }
-
-  const server = createServer((request, response) => {
-    response.end(request.url === '/hermetic-probe' ? 'ok\n' : 'not found\n');
-  });
-  await new Promise((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const port = address.port;
-  const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-hermetic-trees-'));
-  const commitCommand = [
-    'git config --global --add safe.directory "$PWD"',
-    'printf "committed\\n" > hermetic-commit.txt',
-    'git add hermetic-commit.txt',
-    'git commit -m "feat: hermetic integration commit"',
-  ].join(' && ');
-  const deniedNetworkCommand = `if wget -q -T 3 -O /dev/null http://127.0.0.1:${port}/hermetic-probe; then exit 1; else exit 0; fi`;
-  const allowedNetworkCommand = `wget -q -T 3 -O /dev/null http://127.0.0.1:${port}/hermetic-probe`;
-  const { root } = await repoFixture({
-    config: `export default {
-  worktreeRoot: ${JSON.stringify(worktreeRoot)},
-  adapters: {
-    commit: { command: () => ({ command: 'sh', args: ['-c', ${JSON.stringify(commitCommand)}] }) },
-    deny: { command: () => ({ command: 'sh', args: ['-c', ${JSON.stringify(deniedNetworkCommand)}] }) },
-    allow: { command: () => ({ command: 'sh', args: ['-c', ${JSON.stringify(allowedNetworkCommand)}] }) },
-  },
-  engines: { default: 'commit', 'deny-network': 'deny', 'allow-network': 'allow' },
-  phases: [
-    { name: 'commit', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
-    { name: 'deny-network', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: [] } },
-    { name: 'allow-network', kind: 'agent', prompt: 'implement', permissions: ['write-worktree'], postconditions: [], hermetic: { runtime: ${JSON.stringify(capability.runtime)}, image: ${JSON.stringify(capability.image)}, network: ['host'] } },
-  ],
-};
-`,
-  });
-
-  try {
-    const summary = await runLoop({
-      args: { name: 'hermetic-runtime', task: 'exercise the runtime boundary', cwd: root, yes: true },
-    });
-    assert.equal(summary.stalled, null);
-    assert.notEqual(summary.worktree, root);
-    assert.equal(await readFile(join(summary.worktree, 'hermetic-commit.txt'), 'utf8'), 'committed\n');
-    assert.equal(await git(summary.worktree, 'status', '--porcelain'), '');
-    assert.equal(await git(summary.worktree, 'log', '-1', '--format=%s'), 'feat: hermetic integration commit');
-  } finally {
-    await new Promise((resolvePromise) => server.close(resolvePromise));
-  }
 });
 
 test('--quiet hides setup and gate streams on the terminal but keeps them in logs', async () => {

@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getAggregateMetrics, getRunStatus, listRuns, listRunStatuses } from '../src/run-read.mjs';
+import { getAggregateMetrics, getRunStatus, listRuns, listRunStatuses, replayRun } from '../src/run-read.mjs';
 import { runCommand } from '../src/command.mjs';
 import { cancelRun, signalTarget } from '../src/run-control.mjs';
 import { cleanRuns } from '../src/run-clean.mjs';
@@ -264,4 +264,109 @@ test('clean skips a run locked or resumed after candidate listing', async (t) =>
   await readFile(locked.path);
   await readFile(resumed.path);
   await assert.rejects(readFile(eligible.path), { code: 'ENOENT' });
+});
+
+test('replay reports a missing snapshot without blaming the base SHA', async (t) => {
+  const root = await fixture(t);
+  const run = await createRun(root, 'no-snapshot', {
+    phases: [{ phase: 'gate', kind: 'gate', role: 'gate', status: 'completed' }],
+  });
+
+  const result = await replayRun('no-snapshot', { cwd: root });
+  assert.deepEqual(result, {
+    name: 'no-snapshot',
+    runId: run.data.runId,
+    dryRun: true,
+    baseSha: { value: null, available: false },
+    worktree: { path: root, available: true },
+    config: null,
+    timeline: [
+      {
+        phase: 'gate',
+        kind: 'gate',
+        role: 'gate',
+        round: null,
+        status: 'completed',
+        inputSha: null,
+        outputSha: null,
+        verdict: null,
+        gateReceipts: [],
+        prompt: null,
+      },
+    ],
+    divergences: [{ type: 'snapshot', message: 'snapshot.json is missing' }],
+  });
+});
+
+test('replay reports snapshot and per-phase config hash divergences', async (t) => {
+  const root = await fixture(t);
+  const baseSha = await git(root, 'rev-parse', 'HEAD');
+  const snapshotConfigHash = 'f'.repeat(64);
+  const resolvedConfig = { promptDir: '.loop/prompts' };
+  const run = await RunState.open(join(root, '.loop/runs'), 'config-drift', {
+    name: 'config-drift',
+    worktree: root,
+  });
+  run.manifest.append({
+    phase: 'implement',
+    kind: 'agent',
+    role: 'agent',
+    status: 'completed',
+    configHash: 'e'.repeat(64),
+  });
+  run.manifest.append({
+    phase: 'gate',
+    kind: 'gate',
+    role: 'gate',
+    status: 'completed',
+    configHash: snapshotConfigHash,
+  });
+  await run.saveSnapshot({
+    baseSha,
+    configHash: snapshotConfigHash,
+    resolvedConfig,
+    worktree: root,
+  });
+  await run.record({ status: 'completed' });
+  await run.release();
+
+  const result = await replayRun('config-drift', { cwd: root });
+  assert.deepEqual(result, {
+    name: 'config-drift',
+    runId: run.data.runId,
+    dryRun: true,
+    baseSha: { value: baseSha, available: true },
+    worktree: { path: root, available: true },
+    config: { hash: snapshotConfigHash, resolved: resolvedConfig },
+    timeline: [
+      {
+        phase: 'implement',
+        kind: 'agent',
+        role: 'agent',
+        round: null,
+        status: 'completed',
+        inputSha: null,
+        outputSha: null,
+        verdict: null,
+        gateReceipts: [],
+        prompt: null,
+      },
+      {
+        phase: 'gate',
+        kind: 'gate',
+        role: 'gate',
+        round: null,
+        status: 'completed',
+        inputSha: null,
+        outputSha: null,
+        verdict: null,
+        gateReceipts: [],
+        prompt: null,
+      },
+    ],
+    divergences: [
+      { type: 'config', message: 'Snapshot resolvedConfig does not match its recorded configHash' },
+      { type: 'config', phase: 'implement', message: 'Phase configHash differs from snapshot: implement' },
+    ],
+  });
 });

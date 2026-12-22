@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-22
+
+### Changed
+- Contributing guidelines now ask contributors to open an issue rather than a pull request
+
+### Fixed
+- Reviewer verdict writing is now more robust
+
 ## [0.16.0] - 2026-12-18
 
 ### Added

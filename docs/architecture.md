@@ -9,7 +9,13 @@ The driver controls the workflow deterministically. Configured agent CLIs supply
 
 ## Pipeline orchestration
 
-`src/pipeline.mjs` is the composition root. It parses and validates a run, loads configuration and saved state, builds the shared run context, and wires up the operations that execute phases. It also holds the implementation-specific agent, gate, review-repair, manifest, and budget operations.
+`src/pipeline.mjs` is the composition root. It parses and validates a run, loads configuration and saved state, builds the shared run context, and wires up the operations that execute phases. It also holds the remaining gate, publish, setup, manifest, and budget operations.
+
+`src/agent-invocation.mjs` runs agent phases: engine fallback chains, disposable source snapshots for read-only phases, prompt rendering and persona resolution, post-run ref and worktree checks, runner commits, and `CheckoutBranchError`.
+
+`src/evidence-phase.mjs` owns the stateful evidence phase workflow: scenario selection (`selectEvidence`), resume and reset handling for interrupted or re-run evidence commits, receipt progress entries, and invoking `src/evidence.mjs`.
+
+Neither phase module imports `src/pipeline.mjs`. The composition root passes in the helpers they need (manifest recording, the log tee, phase invocation, network errors, and `runAgent` for evidence selection) through an injected deps argument, and `src/evidence-phase.mjs` imports `CheckoutBranchError` from `src/agent-invocation.mjs`. Keep that direction: a new dependency from either module back to `pipeline.mjs` creates an import cycle.
 
 `src/runner.mjs` owns the phase workflow. Given normalized phase descriptors and injected operations, it handles:
 
@@ -64,12 +70,12 @@ These modules support the orchestration layer:
 - `src/hermetic.mjs`: hermetic runtime policy
 - `src/adapters.mjs`: agent adapters, including each adapter's named-agent support (`agentSupport`)
 - `src/agents.mjs`: named-agent definitions (lookup, frontmatter parsing, inline prompt wrapping) and the setup diagnostics shared by `doctor` and runs. See [Named agents](agents.md).
-- `src/git.mjs`: Git operations. `classifyRefChanges` sorts the refs that changed during an artifact-only phase into blocking changes (the run's own branch and tags) and ignored changes (every other ref). `pipeline.mjs` applies it in `runAgent`, not `policy.mjs`. See [Isolation and state](loop.md#isolation-and-state).
+- `src/git.mjs`: Git operations. `classifyRefChanges` sorts the refs that changed during an artifact-only phase into blocking changes (the run's own branch and tags) and ignored changes (every other ref). `src/agent-invocation.mjs` applies it in `runAgent`, not `policy.mjs`. See [Isolation and state](loop.md#isolation-and-state).
 - `src/operational-context.mjs`: resolves the repository root and runs directory for operator commands. It loads configuration with `loadConfig` when validation is requested, and otherwise uses a lenient loader that falls back to defaults only when no config file exists.
 - `src/watch-format.mjs` is the `aloop watch --format compact` renderer (`formatWatchEvent`). It formats the events that `src/run-read.mjs` produces and doesn't change them, so NDJSON output and the event contract stay the same. See [Watching runs](operations.md#watching-runs).
 - `src/operations.mjs` exports the operator commands. `src/run-read.mjs` supplies the lock-aware read model for library callers (`getRunStatus`, `listRunStatuses`, `listRuns`). The CLI's `runOperationalCommand` lives in `bin/loop.mjs` and isn't a package export. `src/run-control.mjs` handles cancellation, `src/run-clean.mjs` handles retention and cleanup, and `src/operational-setup.mjs` owns `init` and `doctor`. `src/run-lock.mjs` shares lock reading and liveness with `state.mjs`; a PID counts as live only when its recorded process identity matches. See [Operational run commands](operations.md).
 - `src/publish.mjs`: the publish use case, the GitHub backend, and backend resolution. `src/backends/gitlab.mjs` holds the bundled GitLab backend and `glab` transport. See [Publishing](publishing.md).
-- `src/evidence.mjs`: the evidence phase's pure and host-side helpers: plan normalization, scenario execution and receipts, summary-manifest validation, and the scoped evidence commit. `pipeline.mjs` (`runEvidence`) drives it. See [Evidence scenarios](evidence.md).
+- `src/evidence.mjs`: the evidence phase's pure and host-side helpers: plan normalization, scenario execution and receipts, summary-manifest validation, and the scoped evidence commit. `src/evidence-phase.mjs` (`runEvidence`) drives it. See [Evidence scenarios](evidence.md).
 - `src/prompts.mjs`: prompts
 - `src/state.mjs`: durable state
 - `src/process-identity.mjs`: the OS identity of a process (Linux boot ID and start time, macOS `ps` start time, Windows PowerShell start ticks), or `null` when it can't be read. The run lock, active-command record, and cancellation use it to separate a live process from a reused PID. See [Concurrent-run protection](run-state.md#concurrent-run-protection).

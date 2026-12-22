@@ -56,6 +56,11 @@ In addition to your notes in the task file (if present), write this JSON to
 `{{VERDICT_FILE}}`. The loop reads only this file to decide whether to continue
 — it does not read your prose or your stdout.
 
+Write the file in one step with your file-editing tool, or with a single
+quoted heredoc (`cat > file <<'EOF'`). Do not build the JSON inside a quoted
+shell or `python -c` string with escaped quotes: stray backslashes make it
+invalid. Then read the file back and confirm it parses before you finish.
+
 ```json
 {
   "verdict": "APPROVED | CHANGES_REQUESTED",

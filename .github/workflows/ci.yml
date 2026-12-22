@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   choose-runner:
-    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@3c1bca650526784ca0c938acd132c75cc89bdeb5 # workflows/v2
+    uses: Syntax-Syllogism/workflows/.github/workflows/choose-runner.yml@95fcb341ef9abe06575cdb3f7c5838c1ca912bbb # workflows/v4
     secrets:
       RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
 
@@ -33,10 +33,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -61,7 +61,7 @@ jobs:
 
       - name: Upload failed CLI scenario evidence
         if: failure() && steps.e2e.outcome == 'failure'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-linux
           include-hidden-files: true
@@ -72,7 +72,9 @@ jobs:
 
   windows-native:
     name: Windows (native PowerShell, no sh)
-    runs-on: windows-latest
+    needs: choose-runner
+    if: '!cancelled()'
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.windows-runs-on || '"windows-latest"') }}
     timeout-minutes: 30
     defaults:
       run:
@@ -80,10 +82,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -135,7 +137,7 @@ jobs:
 
       - name: Upload failed CLI scenario evidence
         if: failure() && steps.e2e.outcome == 'failure'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-windows-native
           include-hidden-files: true
@@ -151,7 +153,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: node .github/scripts/check-public-tree.mjs
 
   hermetic-linux:
@@ -164,8 +166,8 @@ jobs:
       ALOOP_HERMETIC_RUNTIME: docker
       ALOOP_HERMETIC_IMAGE: aloop-hermetic-ci:local
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -184,4 +186,4 @@ jobs:
       - name: Use runner temp dir
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Test real container boundary
-        run: node --import ./test/block-real-engines.mjs --test --test-name-pattern='real hermetic runtime' test/loop.test.mjs
+        run: node --import ./test/block-real-engines.mjs --test --test-name-pattern='real hermetic runtime' test/loop-hermetic.test.mjs
