@@ -12,7 +12,7 @@ jobs:
     # mirror, and this workflow also fires on master. Only the mirror's release
     # branch may publish the docs site.
     if: github.repository == 'Syntax-Syllogism/aloop' && github.ref == 'refs/heads/release'
-    uses: Syntax-Syllogism/workflows/.github/workflows/docs-publish.yml@workflows/v3
+    uses: Syntax-Syllogism/workflows/.github/workflows/docs-publish.yml@4f6fb90bbccb155e5e881187af7b79caa2ef3256 # workflows/v3
     with:
       tool_slug: 'aloop'
       public_repo: 'Syntax-Syllogism/aloop'
