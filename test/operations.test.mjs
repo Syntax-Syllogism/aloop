@@ -1436,25 +1436,25 @@ test('watch reports appeared and removed runs independently across repositories'
 test('watch --once exits after the first appeared event', async () => {
   const root = await fixture();
   await completedRun(root, 'existing');
+  const args = parseLoopArgs(['watch', '--initial', '--once', '--interval', '1', '--timeout', '30s']);
+  // Keep the parser check above, but shorten the poll delay so the new run is observed without a full second wait.
+  args.intervalMs = 10;
   const output = [];
   let snapshotWritten;
   const initialSnapshot = new Promise((resolve) => {
     snapshotWritten = resolve;
   });
-  const watching = watchCommand(
-    parseLoopArgs(['watch', '--initial', '--once', '--interval', '1', '--timeout', '30s']),
-    {
-      cwd: root,
-      output: {
-        write: (line, callback) => {
-          output.push(line);
-          if (JSON.parse(line).type === 'snapshot') snapshotWritten(undefined);
-          callback?.();
-        },
-        error: (line) => output.push(line),
+  const watching = watchCommand(args, {
+    cwd: root,
+    output: {
+      write: (line, callback) => {
+        output.push(line);
+        if (JSON.parse(line).type === 'snapshot') snapshotWritten(undefined);
+        callback?.();
       },
+      error: (line) => output.push(line),
     },
-  );
+  });
   // The initial snapshot shows that the watcher has taken its baseline.
   await Promise.race([
     initialSnapshot,

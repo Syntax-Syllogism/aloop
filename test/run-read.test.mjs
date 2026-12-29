@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
+import fsPromises, { mkdtemp, realpath, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import childProcess, { execFile, spawn } from 'node:child_process';
@@ -7,9 +7,17 @@ import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getAggregateMetrics, getRunStatus, listRuns, listRunStatuses, replayRun } from '../src/run-read.mjs';
+import {
+  getAggregateMetrics,
+  getRun,
+  getRunStatus,
+  listRuns,
+  listRunStatuses,
+  replayRun,
+  watchRuns,
+} from '../src/run-read.mjs';
 import { runCommand } from '../src/command.mjs';
-import { cancelRun, signalTarget } from '../src/run-control.mjs';
+import { cancelRun, signalTarget, waitForProcessesToStop } from '../src/run-control.mjs';
 import { cleanRuns } from '../src/run-clean.mjs';
 import { doctor } from '../src/operational-setup.mjs';
 import { processIdentity } from '../src/process-identity.mjs';
@@ -88,6 +96,70 @@ test('run read APIs expose saved status, lists, and metrics', async (t) => {
   const [listed] = await listRunStatuses(runsDir, { includeMetrics: true });
   assert.equal(listed.metrics.total.durationMs, 25);
   assert.equal((await getAggregateMetrics(runsDir)).runs, 1);
+});
+
+test('watch reports network loss and restoration transitions without duplicates', async (t) => {
+  const root = await fixture(t);
+  const runsDir = join(root, '.loop/runs');
+  const state = await RunState.open(runsDir, 'networked', { name: 'networked' });
+  const l1 = new Date(2026, 0, 1, 9, 0).getTime();
+  const l2 = new Date(2026, 0, 1, 9, 5).getTime();
+  const l3 = new Date(2026, 0, 1, 9, 10).getTime();
+  const r1 = new Date(2026, 0, 1, 9, 15).getTime();
+  const r2 = new Date(2026, 0, 1, 9, 20).getTime();
+  const r3 = new Date(2026, 0, 1, 9, 25).getTime();
+  const network = (lostAt, phase, source, detail, restoredAt) => ({ lostAt, phase, source, detail, restoredAt });
+  const updates = [
+    network(l2, 'gate', 'npm', 'second loss', null),
+    network(l2, 'review', 'npm', 'third loss', null),
+    network(l2, 'review', 'npm', 'unchanged detail', null),
+    network(l2, 'review', 'npm', 'fifth detail', r1),
+    network(l2, 'review', 'npm', 'changed detail only', r1),
+    network(l3, 'review', 'npm', 'seventh detail', r1),
+    network(l3, 'review', 'npm', 'eighth detail', null),
+    network(l3, 'review', 'codex', 'ninth detail', r2),
+    network(l3, 'review', 'codex', 'tenth detail', r3),
+  ];
+  await state.record({
+    status: 'stalled',
+    currentPhase: 'implement',
+    network: network(l1, 'gate', 'npm', 'first loss', null),
+  });
+  const controller = new AbortController();
+  const events = [];
+  let sleeps = 0;
+  for await (const event of watchRuns({
+    repos: [root],
+    initial: true,
+    signal: controller.signal,
+    sleep: async () => {
+      sleeps += 1;
+      if (sleeps <= updates.length) {
+        await state.record({ status: 'stalled', currentPhase: 'implement', network: updates[sleeps - 1] });
+      } else {
+        controller.abort();
+      }
+    },
+  })) {
+    events.push(event);
+  }
+  await state.release();
+  assert.deepEqual(
+    events.map(({ type }) => type),
+    [
+      'snapshot',
+      'network-lost',
+      'network-lost',
+      'network-restored',
+      'network-lost',
+      'network-restored',
+      'network-lost',
+      'network-restored',
+      'network-restored',
+    ],
+  );
+  assert.deepEqual(events[1].network, updates[0]);
+  assert.deepEqual(events[3].network, updates[3]);
 });
 
 test('doctor checks the executable of a distinct evidence engine', async (t) => {
@@ -210,6 +282,187 @@ test(
     assert.deepEqual(kill.mock.calls[0].arguments, [-pid, 'SIGTERM']);
   },
 );
+
+test('an unavailable own process identity warns once, writes an unverified lock, blocks competing runs, and refuses cancel signals', async (t) => {
+  const root = await fixture(t);
+  const run = await createRun(root, 'unverified-lock', { status: 'running' });
+  const other = await createRun(root, 'unverified-lock-2', { status: 'running' });
+  const warnings = [];
+  const options = { readProcessIdentity: () => null, warn: (message) => warnings.push(message) };
+  const token = await RunState.acquireLock(run.dir, run.data.runId, undefined, options);
+  assert.equal(token.processIdentity, null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /unverified run lock/i);
+  await assert.rejects(RunState.acquireLock(run.dir, run.data.runId, undefined, options), /Run already active/);
+  const otherToken = await RunState.acquireLock(other.dir, other.data.runId, undefined, options);
+  assert.equal(otherToken.processIdentity, null);
+  assert.equal(warnings.length, 1, 'warning should be emitted only once');
+  await RunState.releaseLock(other.dir, otherToken);
+  await RunState.releaseLock(run.dir, token);
+  await assert.rejects(readFile(join(run.dir, 'lock')), { code: 'ENOENT' });
+
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => child.kill());
+  const childToken = await RunState.acquireLock(run.dir, run.data.runId, undefined, options);
+  const owner = { ...childToken, pid: child.pid, processIdentity: null };
+  await rm(join(run.dir, 'lock', `owner-${childToken.pid}-${childToken.token}`));
+  await writeFile(join(run.dir, 'lock', `owner-${owner.pid}-${owner.token}`), JSON.stringify(owner));
+  const signal = t.mock.fn();
+  await assert.rejects(cancelRun('unverified-lock', { cwd: root, signal }), /without a verified process identity/);
+  assert.equal(signal.mock.callCount(), 0);
+  await readFile(join(run.dir, 'lock', `owner-${owner.pid}-${owner.token}`));
+});
+
+test('waitForProcessesToStop probes once up front and once at deadline for exits, hangs, and reused PIDs', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const runWithMockedClock = async (promise, stepMs = 5) => {
+    let settled = false;
+    promise.finally(() => {
+      settled = true;
+    });
+    for (let i = 0; i < 20 && !settled; i += 1) {
+      await Promise.resolve();
+      await Promise.resolve();
+      if (settled) break;
+      t.mock.timers.tick(stepMs);
+    }
+    assert.equal(settled, true, 'waitForProcessesToStop should settle under mocked timers');
+    return promise;
+  };
+  const target = { pid: 999_999_01, processIdentity: 'linux:boot:1' };
+
+  // Process exits during wait: 1 initial probe, no probe on poll.
+  let exitProbes = 0;
+  let exitChecks = 0;
+  const exited = await runWithMockedClock(
+    waitForProcessesToStop([target], 200, {
+      pollMs: 5,
+      probe: () => {
+        exitProbes += 1;
+        return target.processIdentity;
+      },
+      exists: () => {
+        exitChecks += 1;
+        return exitChecks < 3;
+      },
+    }),
+  );
+  assert.equal(exited, true);
+  assert.equal(exitProbes, 1);
+  assert.equal(exitChecks, 3);
+
+  // Process ignores SIGTERM: 1 initial probe + 1 final probe at deadline.
+  t.mock.timers.setTime(0);
+  let hangProbes = 0;
+  let hangChecks = 0;
+  const hung = await runWithMockedClock(
+    waitForProcessesToStop([target], 30, {
+      pollMs: 5,
+      probe: () => {
+        hangProbes += 1;
+        return target.processIdentity;
+      },
+      exists: () => {
+        hangChecks += 1;
+        return true;
+      },
+    }),
+  );
+  assert.equal(hung, false);
+  assert.equal(hangProbes, 2);
+  assert.equal(hangChecks, 6);
+
+  // PID is reused during wait: final identity probe detects mismatch and reports stopped.
+  t.mock.timers.setTime(0);
+  let reuseProbes = 0;
+  let reuseChecks = 0;
+  const reused = await runWithMockedClock(
+    waitForProcessesToStop([target], 30, {
+      pollMs: 5,
+      probe: () => {
+        reuseProbes += 1;
+        return reuseProbes === 1 ? target.processIdentity : 'linux:boot:2';
+      },
+      exists: () => {
+        reuseChecks += 1;
+        return true;
+      },
+    }),
+  );
+  assert.equal(reused, true);
+  assert.equal(reuseProbes, 2);
+  assert.equal(reuseChecks, 6);
+});
+
+test('listRuns reads runs concurrently and preserves updatedAt-desc then slug order', async (t) => {
+  const root = await fixture(t);
+  const runsDir = join(root, '.loop/runs');
+  const entries = [
+    ['charlie', '2026-12-20T00:00:00.000Z'],
+    ['alpha', '2026-12-22T00:00:00.000Z'],
+    ['delta', '2026-12-21T00:00:00.000Z'],
+    ['bravo', '2026-12-22T00:00:00.000Z'],
+    ['echo', '2026-12-23T00:00:00.000Z'],
+    ['foxtrot', '2026-12-19T00:00:00.000Z'],
+  ];
+  for (const [name, updatedAt] of entries) {
+    const state = await createRun(root, name);
+    const saved = JSON.parse(await readFile(state.path, 'utf8'));
+    saved.updatedAt = updatedAt;
+    await writeFile(state.path, JSON.stringify(saved, null, 2));
+  }
+
+  let active = 0;
+  let maxActive = 0;
+  let released = false;
+  const waiters = [];
+  const releaseAll = () => {
+    if (released) return;
+    released = true;
+    clearTimeout(fallback);
+    for (const resolve of waiters.splice(0)) resolve();
+  };
+  const fallback = setTimeout(releaseAll, 1000);
+  fallback.unref?.();
+  const originalReadFile = fsPromises.readFile;
+  const readSpy = t.mock.method(fsPromises, 'readFile', async (path, ...rest) => {
+    const isRunState = typeof path === 'string' && path.startsWith(runsDir) && path.endsWith('state.json');
+    if (!isRunState) return originalReadFile(path, ...rest);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    try {
+      if (!released) {
+        await new Promise((resolve) => {
+          waiters.push(resolve);
+          if (waiters.length === 4) setImmediate(releaseAll);
+        });
+      }
+      return await originalReadFile(path, ...rest);
+    } finally {
+      active -= 1;
+    }
+  });
+  syncBuiltinESMExports();
+  let statuses;
+  try {
+    statuses = await listRunStatuses(runsDir);
+  } finally {
+    releaseAll();
+    readSpy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(maxActive, 4);
+  assert.deepEqual(
+    statuses.map(({ name }) => name),
+    ['echo', 'alpha', 'bravo', 'delta', 'charlie', 'foxtrot'],
+  );
+
+  const listed = await listRuns({ cwd: root });
+  assert.deepEqual(
+    listed.map(({ name }) => name),
+    ['echo', 'alpha', 'bravo', 'delta', 'charlie', 'foxtrot'],
+  );
+});
 
 test('cancel skips both a stale runner and a stale active-command PID', async (t) => {
   const root = await fixture(t);
@@ -368,5 +621,20 @@ test('replay reports snapshot and per-phase config hash divergences', async (t) 
       { type: 'config', message: 'Snapshot resolvedConfig does not match its recorded configHash' },
       { type: 'config', phase: 'implement', message: 'Phase configHash differs from snapshot: implement' },
     ],
+  });
+});
+
+test('getRun rejects an empty name and reports a missing run in the runs directory', async (t) => {
+  const root = await fixture(t);
+  const runsDir = join(root, '.loop/runs');
+  await assert.rejects(getRun('', { cwd: root }), (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'A run name is required.');
+    return true;
+  });
+  await assert.rejects(getRun('missing-run', { cwd: root }), (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, `Run "missing-run" was not found in ${runsDir}.`);
+    return true;
   });
 });

@@ -26,7 +26,8 @@ export async function stubCommand(directory, name, source) {
   } catch (error) {
     // A fixture may replace the script between invocations of the command.
     if (error.code === 'EEXIST') return executable;
-    if (error.code !== 'EXDEV' && error.code !== 'EPERM') throw error;
+    // Windows runners can reject a hardlink to the cached stub with UNKNOWN (-4094).
+    if (!['EXDEV', 'EPERM', 'EACCES', 'UNKNOWN'].includes(error.code)) throw error;
     await copyFile(launcher, executable);
   }
   return executable;

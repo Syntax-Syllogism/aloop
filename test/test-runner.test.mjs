@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -91,4 +91,20 @@ test('second', () => assert.fail('second quarantined test ran'));
   assert.match(quarantined.stdout, /quarantined leaf ran/);
   assert.match(quarantined.stdout, /second quarantined test ran/);
   assert.doesNotMatch(quarantined.stdout, /(?:regex decoy|same leaf|longer name|non-Node entry) ran/);
+});
+
+test('Windows CI runs two test files at a time only on hosted runners', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replaceAll(
+    '\r\n',
+    '\n',
+  );
+  const windowsJob = workflow.slice(workflow.indexOf('\n  windows-native:'), workflow.indexOf('\n  public-tree:'));
+
+  // npm.cmd, because PowerShell's npm.ps1 shim can swallow the `--`.
+  assert.ok(
+    windowsJob.includes(
+      "- name: Test full suite\n        run: npm.cmd test -- ${{ runner.environment == 'github-hosted' && '--test-concurrency=2' || '' }}\n",
+    ),
+  );
+  assert.equal(workflow.match(/--test-concurrency=/g)?.length, 1);
 });

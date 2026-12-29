@@ -6,6 +6,7 @@
 import { stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { formatCommands } from './config.mjs';
+import { recordRunIncident, recordRunResolution } from './decision-hook.mjs';
 import { evidenceMarkdown, latestEvidence } from './evidence.mjs';
 import { describeJudgeEntry, judgeBlockers, readResponse } from './judge.mjs';
 import {
@@ -1105,5 +1106,22 @@ export async function runPhases({
     }
     await state.markComplete(phase.name);
     summary.phases.push({ name: phase.name, ok: true });
+  }
+  if (ctx.dryRun) return;
+  if (summary.stalled) {
+    if (!/stopped by user|skipped by user/.test(summary.stalled.reason ?? '')) {
+      const outcome = await recordRunIncident(ctx, {
+        phase: summary.stalled.phase ?? state.data.currentPhase,
+        reason: summary.stalled.reason,
+        output: summary.stalled.output,
+        findings: summary.stalled.findings,
+        kind: 'stall',
+        taskFile: summary.taskFile ?? state.data.taskFile,
+      });
+      if (outcome?.error) log(`  decision hook: ${outcome.error}`);
+    }
+  } else {
+    const outcome = await recordRunResolution(ctx, { outcome: 'resolved', reason: 'run completed' });
+    if (outcome?.error) log(`  decision hook: ${outcome.error}`);
   }
 }

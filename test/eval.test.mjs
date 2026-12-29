@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { formatEvalSummaryTable, formatEvalTable, runEval, runEvalCell, summarizeEval } from '../src/eval.mjs';
@@ -176,6 +176,29 @@ test('runEvalCell uses the configured shell for held-out string checks', async (
   assert.equal(result.escapedDefect, false);
 });
 
+test('runEvalCell records an invalid config error and reports an incomplete cell', async () => {
+  const config = {
+    name: 'invalid-config',
+    configSource: "export default { phases: ['not-a-phase'] };\n",
+  };
+  const task = { id: 'broken-config', files: { 'README.md': '# fixture\n' } };
+  const result = await silently(() => runEvalCell({ task, config }));
+  assert.deepEqual(result, {
+    task: 'broken-config',
+    config: 'invalid-config',
+    completed: false,
+    stalled: null,
+    escapedDefect: null,
+    roundsToConverge: null,
+    cost: null,
+    durationMs: null,
+    approvedSha: null,
+    runDir: null,
+    snapshotPath: null,
+    error: 'Unknown phase "not-a-phase"; define it as an object to add a custom phase.',
+  });
+});
+
 test('runEval sweeps a corpus x matrix and summarizeEval aggregates per config', async () => {
   const results = await silently(() =>
     runEval({
@@ -205,4 +228,77 @@ test('runEval sweeps a corpus x matrix and summarizeEval aggregates per config',
     /CONFIG\tCELLS\tCOMPLETION_RATE\tESCAPED_DEFECT_RATE\tAVG_ROUNDS\tTOTAL_COST\tTOTAL_DURATION_MS/,
   );
   assert.match(summaryTable, /fake-engine\t2\t1\t0\.5/);
+});
+
+async function generatedConfigBody(result) {
+  const configPath = join(dirname(dirname(dirname(result.runDir))), 'loop.config.mjs');
+  return JSON.parse((await readFile(configPath, 'utf8')).replace(/^export default /, '').replace(/;\n?$/, ''));
+}
+
+test('runEvalCell default config builds gate and phases from the task', async (t) => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'aloop-eval-defaults-'));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const task = {
+    id: 'task-defaults',
+    files: { 'README.md': '# fixture\n' },
+    task: 'Do nothing.',
+    phases: ['gate'],
+    gate: ['node -e "process.exit(0)"'],
+  };
+  const result = await silently(() =>
+    runEvalCell({ task, config: { name: 'task-defaults', runArgs: { dryRun: true } }, baseDir }),
+  );
+  assert.equal(result.completed, true, result.error ?? result.stalled?.reason);
+  assert.deepEqual(await generatedConfigBody(result), {
+    gate: ['node -e "process.exit(0)"'],
+    worktrees: false,
+    phases: ['gate'],
+    engines: { default: 'claude' },
+  });
+});
+
+test('runEvalCell default config tolerates a task without gate and applies config extra overrides', async (t) => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'aloop-eval-no-gate-'));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const gate = [{ argv: [process.execPath, '-e', 'process.exit(0)'] }];
+  const task = {
+    id: 'no-gate',
+    files: { 'README.md': '# fixture\n' },
+    task: 'Do nothing.',
+  };
+  const result = await silently(() =>
+    runEvalCell({
+      task,
+      config: { name: 'no-gate', phases: ['gate'], configExtra: { gate }, runArgs: { dryRun: true } },
+      baseDir,
+    }),
+  );
+  assert.equal(result.completed, true, result.error ?? result.stalled?.reason);
+  assert.deepEqual(await generatedConfigBody(result), {
+    gate,
+    worktrees: false,
+    phases: ['gate'],
+    engines: { default: 'claude' },
+  });
+});
+
+test('runEvalCell default config falls back to the default phase list', async (t) => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'aloop-eval-default-phases-'));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const task = {
+    id: 'default-phase-list',
+    files: { 'README.md': '# fixture\n' },
+    task: 'Do nothing.',
+    gate: ['node -e "process.exit(0)"'],
+  };
+  const result = await silently(() =>
+    runEvalCell({ task, config: { name: 'default-phase-list', runArgs: { dryRun: true } }, baseDir }),
+  );
+  assert.equal(result.completed, true, result.error ?? result.stalled?.reason);
+  assert.deepEqual(await generatedConfigBody(result), {
+    gate: ['node -e "process.exit(0)"'],
+    worktrees: false,
+    phases: ['implement', 'gate', 'review'],
+    engines: { default: 'claude' },
+  });
 });

@@ -82,6 +82,14 @@ const matches = ${JSON.stringify(judge)} === 'partial'
 process.stdout.write(JSON.stringify({ matches }));
 `,
   );
+  const judgeMatches =
+    judge === 'partial'
+      ? '[{ current: 0, previous: 0 }]'
+      : judge === 'none'
+        ? '[]'
+        : judge === 'probability'
+          ? 'request.current.map((_, current) => ({ current, previous: 0, probability: 0.75 }))'
+          : 'request.current.map((_, current) => ({ current, previous: 0 }))';
   await stubCommand(bin, 'claude', CLAUDE_STUB);
   await writeFile(
     join(root, 'loop.config.mjs'),
@@ -97,9 +105,7 @@ process.stdout.write(JSON.stringify({ matches }));
         ? "async () => { throw new Error('unavailable'); }"
         : judge === 'timeout'
           ? '() => new Promise(() => {})'
-          : `async (request) => ({ matches: ${JSON.stringify(judge)} === 'partial'
-      ? [{ current: 0, previous: 0 }]
-      : request.current.map((_, current) => ({ current, previous: 0 })) })`
+          : `async (request) => ({ matches: ${judgeMatches} })`
     },
     onRepeat: ${JSON.stringify(onRepeat)},
     timeoutMs: ${timeoutMs},

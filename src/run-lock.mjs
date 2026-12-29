@@ -19,7 +19,7 @@ export function hasUnverifiedProcessIdentity(identity) {
   );
 }
 
-function pidExists(pid) {
+export function pidExists(pid) {
   try {
     process.kill(pid, 0);
     return true;
@@ -53,7 +53,7 @@ export function isProcessAlive(
   return pidExists(pid);
 }
 
-function isProcessGroupAlive(groupId) {
+export function isProcessGroupAlive(groupId) {
   if (process.platform === 'win32' || !Number.isInteger(groupId) || groupId <= 0 || groupId === process.pid)
     return false;
   try {
@@ -64,7 +64,7 @@ function isProcessGroupAlive(groupId) {
   }
 }
 
-export function isActiveProcessAlive(activeProcess) {
+export function isActiveProcessAlive(activeProcess, { probe = processIdentity } = {}) {
   const identity = activeProcess?.processIdentity;
   if (
     (identity === undefined || hasUnverifiedProcessIdentity(identity)) &&
@@ -73,7 +73,7 @@ export function isActiveProcessAlive(activeProcess) {
     if (identity === undefined) warnLegacyIdentity();
     return true;
   }
-  return isProcessAlive(activeProcess?.pid, identity);
+  return isProcessAlive(activeProcess?.pid, identity, { probe });
 }
 
 export async function readActiveProcess(dir) {

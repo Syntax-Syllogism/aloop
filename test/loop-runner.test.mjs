@@ -16,6 +16,7 @@ import { phaseIsSkippable, publishingAttestation } from '../src/policy.mjs';
 import { assessReviewRisk, normalizeReviewRouting } from '../src/review-routing.mjs';
 import { formatPhase, withProgressOutput } from '../src/reporter.mjs';
 import { watchRuns } from '../src/run-read.mjs';
+import { formatUsageLimitStatus } from '../src/network.mjs';
 import { createBranchWithCommit, git, repoFixture } from './loop-fixtures.mjs';
 
 test('policy allows skipping only optional non-gate, non-verdict phases', () => {
@@ -224,6 +225,21 @@ test('an engine usage limit stalls with the reset time instead of a network loss
       display.join('\n'),
     );
   }
+});
+
+test('usage limit status formats an unavailable engine with its reset time', () => {
+  const at = new Date(2026, 0, 1, 9, 5).getTime();
+  assert.equal(
+    formatUsageLimitStatus({
+      source: 'opencode',
+      kind: 'unavailable',
+      at,
+      phase: 'review',
+      resetsAt: '6:25 PM',
+      detail: 'Free models unavailable',
+    }),
+    'opencode unavailable at 09:05 in review, resets at 6:25 PM (Free models unavailable)',
+  );
 });
 
 test('no-worktree dry run previews the switch and a fresh run branches from the selected base', async (t) => {

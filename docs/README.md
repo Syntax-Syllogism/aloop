@@ -11,7 +11,8 @@ Installed CLI users can browse these guides with `aloop help -g` or print a guid
 
 - [Agentic loop runner](loop.md): install and configure aloop, run a task, resume a stalled run, and learn the phases and safeguards.
 - [Named agents](agents.md): select CLI personas, check requirements, and diagnose agent setup.
-- [Platform support](platform.md): supported hosts, Windows modes, timeout cleanup, and terminal confirmation.
+- [Decision hook](decision-hook.md): opt-in incident spool for stalled, ambiguous, and failed runs.
+- [Platform support](platform.md): supported hosts, Windows modes, native Windows test runs, timeout cleanup, and terminal confirmation.
 - [Hermetic phase execution](hermetic.md): run phases in containers, with network allow-lists, environment forwarding, and publish secrets.
 - [Architecture and module boundaries](architecture.md): how the driver is put together, for contributors.
 - [Publishing](publishing.md): write the PR description, and what the driver guarantees when it pushes and creates the PR.

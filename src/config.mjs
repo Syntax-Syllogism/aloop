@@ -6,6 +6,7 @@ import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { normalizeDecisionHookConfig } from './decision-hook.mjs';
 import { PERMISSIONS, resolveEngine } from './adapters.mjs';
 import { normalizeHermeticConfig, resolvePhaseHermetic } from './hermetic.mjs';
 import { normalizeReviewRouting } from './review-routing.mjs';
@@ -24,6 +25,7 @@ const defaults = {
   // not something the run can undo for you.
   remote: null,
   adapters: {},
+  decisionHook: null,
   judge: null,
   judges: {},
   engines: { default: { name: 'claude' } },
@@ -809,6 +811,7 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
   merged.judge = normalizeJudge(merged.judge, merged.judges);
   merged.engines = normalizeEngines(merged.engines, merged.adapters);
   merged.budget = normalizeBudget(merged.budget);
+  merged.decisionHook = normalizeDecisionHookConfig(merged.decisionHook, { repoRoot: cwd });
   merged.hermetic = normalizeHermeticConfig(merged.hermetic);
   if (!merged.publish || typeof merged.publish !== 'object' || Array.isArray(merged.publish)) {
     throw new Error('`publish` must be an object with backend and draft settings.');

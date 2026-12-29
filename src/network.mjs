@@ -186,7 +186,11 @@ export function createNetworkMonitor({
               (event.type === 'result' && event.is_error === true)
             : engine === 'opencode'
               ? event.type === 'error'
-              : true);
+              : engine === 'gemini'
+                ? event.type === 'error' || (event.type === 'result' && event.status !== 'success')
+                : engine === 'agy'
+                  ? event.event === 'result' && Boolean(event.result?.status) && event.result.status !== 'SUCCESS'
+                  : true);
         let candidates = [line];
         if (event) candidates = diagnosticEvent ? [...diagnosticStrings(event)] : [];
         const at = now();

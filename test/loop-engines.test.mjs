@@ -10,6 +10,8 @@ import { computeRunMetrics } from '../src/metrics.mjs';
 import { GitFacade } from '../src/git.mjs';
 import { publish } from '../src/publish.mjs';
 import { runLoop } from '../src/pipeline.mjs';
+import { resetRenderer, writeOutput } from '../src/reporter.mjs';
+import { RunState } from '../src/state.mjs';
 import {
   hermeticEnvironment,
   hermeticInvocation,
@@ -1488,6 +1490,75 @@ test('a stalled run under --quiet still prints the stall report with the output 
   assert.match(text, /✗ stalled in "gate"/);
   assert.match(text, /STALL-TAIL/);
   assert.match(text, /Resume: {3}aloop/);
+});
+
+test('stops and resets the quiet renderer when the final state.record rejects', async () => {
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'loop-trees-'));
+  const { root, workItem } = await repoFixture({
+    config: `export default {
+  gate: [{ argv: [process.execPath, '-e', 'process.exit(0)'] }],
+  phases: ['gate'],
+  worktreeRoot: ${JSON.stringify(worktreeRoot)},
+};
+`,
+  });
+  const originalRecord = RunState.prototype.record;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const originalStdoutWrite = process.stdout.write;
+  const intervals = new Set();
+  const cleared = new Set();
+  let rejected = false;
+  let captured = '';
+
+  globalThis.setInterval = /** @type {any} */ (
+    (handler, timeout, ...args) => {
+      const id = originalSetInterval(handler, timeout, ...args);
+      intervals.add(id);
+      return id;
+    }
+  );
+  globalThis.clearInterval = (id) => {
+    cleared.add(id);
+    return originalClearInterval(id);
+  };
+  RunState.prototype.record = async function record(patch) {
+    if (!rejected && patch?.status === 'completed') {
+      rejected = true;
+      throw new Error('disk full');
+    }
+    return originalRecord.call(this, patch);
+  };
+
+  try {
+    await assert.rejects(
+      runLoop({ args: { taskFile: workItem, cwd: root, yes: true, quiet: true, heartbeatMinutes: 1 } }),
+      /disk full/,
+    );
+    assert.equal(rejected, true, 'expected final state.record({ status: "completed" }) to be attempted');
+    assert.ok(intervals.size > 0, 'expected quiet renderer to start a heartbeat interval');
+    for (const id of intervals) {
+      assert.ok(cleared.has(id), 'expected quiet renderer heartbeat interval to be cleared on shutdown failure');
+    }
+    process.stdout.write = /** @type {any} */ (
+      (chunk, ...rest) => {
+        if (typeof chunk === 'string') {
+          captured += chunk;
+          return true;
+        }
+        return originalStdoutWrite.call(process.stdout, chunk, ...rest);
+      }
+    );
+    writeOutput('AFTER-FAIL');
+    assert.equal(captured, 'AFTER-FAIL', 'expected resetRenderer to restore plain output after shutdown failure');
+  } finally {
+    process.stdout.write = originalStdoutWrite;
+    RunState.prototype.record = originalRecord;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+    for (const id of intervals) originalClearInterval(id);
+    resetRenderer();
+  }
 });
 
 test('on-repeat requires a configured judge and preserves misconfiguration errors', async () => {

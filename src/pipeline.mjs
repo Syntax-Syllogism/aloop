@@ -3,8 +3,8 @@
 /** @typedef {import('./types.js').Summary} Summary */
 /** @typedef {import('./types.js').Engine} Engine */
 
-import { appendFile, readFile, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createLogWriter } from './log-writer.mjs';
 import packageJson from '../package.json' with { type: 'json' };
 import { adapterFor, engineChain, resolvePhaseAgent, validateAgent } from './adapters.mjs';
@@ -12,18 +12,23 @@ import { CheckoutBranchError, runAgent } from './agent-invocation.mjs';
 import { agentPhases, diagnoseAgents } from './agents.mjs';
 import { commandInvocation, runCommand } from './command.mjs';
 import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList } from './config.mjs';
+import { recordRunIncident } from './decision-hook.mjs';
 import { evidenceMarkdown, latestEvidence } from './evidence.mjs';
 import { runEvidence } from './evidence-phase.mjs';
 import { GitFacade } from './git.mjs';
-import {
-  hermeticEnvironment,
-  hermeticInvocation,
-  hermeticRuntimes,
-  hermeticSnapshot,
-  runPhaseCommand,
-} from './hermetic.mjs';
+import { hermeticEnvironment, hermeticRuntimes, hermeticSnapshot, runPhaseCommand } from './hermetic.mjs';
 import { canonicalizeConfig, hashConfig } from './manifest.mjs';
 import { computeRunMetrics } from './metrics.mjs';
+import {
+  fileExists,
+  gitMetadataDirs,
+  gitMetadataMount,
+  manifestEntry,
+  networkError,
+  phaseInvocation,
+  recordManifest,
+  tee,
+} from './phase-helpers.mjs';
 import { publish } from './publish.mjs';
 import { resolvePresetPromptDir } from './prompts.mjs';
 import {
@@ -164,88 +169,6 @@ async function resolveOperatorNote(args, cwd) {
   return text === null ? null : { text };
 }
 
-async function fileExists(path) {
-  try {
-    return (await stat(path)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-async function tee(path, text) {
-  await appendFile(path, text);
-}
-
-function networkError(ctx, phase, error) {
-  const reason = ctx.network.failure(phase, ctx.state.data.phaseStartedAt);
-  if (!reason) return error;
-  return Object.assign(new Error(reason, { cause: error }), {
-    ...error,
-    networkStall: { phase, reason },
-  });
-}
-
-function phaseInvocation(phase, ctx, { command, args, cwd, mounts }) {
-  if (!phase.hermetic) {
-    return { command, args, env: undefined, policy: { mode: 'host' } };
-  }
-  return hermeticInvocation({
-    settings: phase.hermetic,
-    command,
-    args,
-    cwd,
-    mounts: [
-      ...mounts,
-      ...(ctx.dryRun
-        ? []
-        : [
-            { path: ctx.activeProcessPath, mode: 'ro' },
-            { path: ctx.state.lockPath, mode: 'ro' },
-          ]),
-    ],
-  });
-}
-
-function gitMetadataDirs(ctx) {
-  if (!ctx.gitCommonDir) return [];
-  const relativePath = relative(ctx.worktree, ctx.gitCommonDir);
-  const isInsideWorktree = relativePath === '' || (!relativePath.startsWith('..') && !isAbsolute(relativePath));
-  return isInsideWorktree ? [] : [ctx.gitCommonDir];
-}
-
-function gitMetadataMount(ctx, mode) {
-  return gitMetadataDirs(ctx).map((path) => ({ path, mode }));
-}
-
-function manifestRole(phase) {
-  if (phase.verdict) return 'verdict';
-  if (phase.kind === 'gate') return 'gate';
-  if (phase.kind === 'evidence') return 'evidence';
-  if (phase.kind === 'publish') return 'publish';
-  if (phase.role === 'repair') return 'repair';
-  return 'agent';
-}
-
-/** @returns {import('./types.js').ManifestEntry} */
-function manifestEntry(phase, ctx, values = {}) {
-  return {
-    phase: phase.name,
-    kind: phase.kind,
-    role: manifestRole(phase),
-    inputSha: null,
-    outputSha: null,
-    promptHash: null,
-    configHash: ctx.configHash,
-    artifacts: [],
-    gateReceipts: [],
-    engine: null,
-    engineInvoked: false,
-    status: 'completed',
-    durationMs: 0,
-    ...values,
-  };
-}
-
 function budgetUsage(ctx) {
   const total = computeRunMetrics(ctx.state.manifest).total;
   const startedAt = Date.parse(ctx.state.data.startedAt);
@@ -311,12 +234,6 @@ async function recordBudgetStall(ctx, phase, budget) {
 
 async function markBudgetExhaustedComplete(state, phase, details = {}) {
   await state.markComplete(phase.name, { ...details, budgetExhausted: true });
-}
-
-async function recordManifest(ctx, entry) {
-  if (ctx.dryRun) return;
-  ctx.state.manifest.append(entry);
-  await ctx.state.save();
 }
 
 async function markStalledManifest(ctx, phase, result, startIndex) {
@@ -584,13 +501,7 @@ async function captureRunSnapshot({ state, rootGit, baseBranch, branch, config, 
   };
 }
 
-export async function runLoop(options = {}) {
-  const { args, confirmInput = null, terminalOpener = openTerminalInput } = options;
-  const cwd = args.cwd ?? process.cwd();
-  const rootGit = new GitFacade(cwd);
-  const repoRoot = await rootGit.toplevel();
-  const operatorNote = await resolveOperatorNote(args, cwd);
-
+async function resolveRunConfig(args, repoRoot, cwd) {
   if (args.config && args.overrideEngine) {
     throw new Error(
       '--config and --override-engine cannot be used together; configure engines in the supplied config file.',
@@ -636,6 +547,235 @@ export async function runLoop(options = {}) {
   if (args.overrideEngine && !args.engine) {
     throw new Error('--override-engine requires --engine <name>.');
   }
+  return config;
+}
+
+async function resolveRunIdentity({
+  args,
+  config,
+  state,
+  cwd,
+  rootGit,
+  task,
+  taskFile,
+  rawTaskFile,
+  configuredBranch,
+}) {
+  const persistedName = args.resume ? state.data.name : null;
+  if (persistedName && args.name && slugFor(args.name) !== persistedName) {
+    throw new Error(`Saved run used identity "${persistedName}"; cannot resume with --name "${args.name}".`);
+  }
+  const persistedTaskFile = args.resume ? state.data.taskFile : null;
+  const taskPathInRunDir = rawTaskFile === '-' ? join(state.dir, 'task.md') : null;
+  const intendedTaskFile = taskPathInRunDir ?? taskFile;
+  if (persistedTaskFile && intendedTaskFile && intendedTaskFile !== persistedTaskFile) {
+    throw new Error(
+      `Saved run used task file "${persistedTaskFile}"; cannot resume with --task-file "${intendedTaskFile}".`,
+    );
+  }
+  const persistedTask = args.resume ? (state.data.task ?? null) : null;
+  if (args.resume && args.task != null && args.task !== persistedTask) {
+    throw new Error(`Saved run used task "${persistedTask ?? ''}"; cannot resume with --task "${args.task}".`);
+  }
+
+  let resolvedTask = task;
+  let resolvedTaskFile = taskFile;
+  if (args.resume) {
+    if (!resolvedTaskFile && persistedTaskFile) resolvedTaskFile = persistedTaskFile;
+    if (resolvedTask == null && persistedTask != null) resolvedTask = persistedTask;
+  }
+
+  const requestedPreset = args.preset ?? config.preset ?? null;
+  const configuredPreset = typeof requestedPreset === 'string' && requestedPreset.trim() ? requestedPreset : null;
+  const hasSavedPreset = args.resume && Object.hasOwn(state.data, 'preset');
+  const savedPreset =
+    hasSavedPreset && typeof state.data.preset === 'string' && state.data.preset.trim()
+      ? state.data.preset
+      : hasSavedPreset
+        ? null
+        : undefined;
+  if (hasSavedPreset && args.preset !== undefined && configuredPreset !== savedPreset) {
+    throw new Error(
+      `Saved run used preset "${savedPreset ?? ''}"; cannot resume with --preset "${args.preset}". Start a new run instead.`,
+    );
+  }
+  const preset = hasSavedPreset ? savedPreset : configuredPreset;
+  const presetResolutionCwd = args.resume && typeof state.data.presetCwd === 'string' ? state.data.presetCwd : cwd;
+  const presetPromptDir = await resolvePresetPromptDir(preset, { cwd: presetResolutionCwd });
+
+  const persistedBranch = args.resume ? state.data.branch : null;
+  if (persistedBranch && args.branch && args.branch !== persistedBranch) {
+    throw new Error(
+      `Saved run used branch "${persistedBranch}"; cannot resume with --branch "${args.branch}". Start a new run instead of resuming with a different branch.`,
+    );
+  }
+  const branch = persistedBranch ?? configuredBranch;
+  const persistedBaseBranch = args.resume ? state.data.baseBranch : null;
+  if (persistedBaseBranch && args.baseBranch && args.baseBranch !== persistedBaseBranch) {
+    throw new Error(
+      `Saved run used base branch "${persistedBaseBranch}"; cannot resume with --base-branch "${args.baseBranch}". Start a new run instead of resuming with a different base.`,
+    );
+  }
+  const baseBranch = persistedBaseBranch ?? args.baseBranch ?? config.baseBranch;
+  if (args.baseBranch && !(await rootGit.localBranchExists(baseBranch))) {
+    throw new Error(`--base-branch "${baseBranch}" does not exist locally. Fetch or check it out first.`);
+  }
+
+  return {
+    task: resolvedTask,
+    taskFile: resolvedTaskFile,
+    taskPathInRunDir,
+    preset,
+    presetResolutionCwd,
+    presetPromptDir,
+    branch,
+    baseBranch,
+  };
+}
+
+async function resolveAgentSettings({ args, config, state, cwd }) {
+  const configuredAgentSettings = Object.fromEntries(
+    agentPhases(config).map((phase) => [phase.name, resolvePhaseAgent(config, phase)]),
+  );
+  const savedAgentSettings = args.resume && !args.config ? state.data.agentSettings : null;
+  if (savedAgentSettings) {
+    for (const phaseName of Object.keys(configuredAgentSettings)) {
+      if (!savedAgentSettings[phaseName]) {
+        throw new Error(
+          `Saved run settings do not include agent phase "${phaseName}"; start a new run instead of resuming with a different phase list.`,
+        );
+      }
+      validateAgent(savedAgentSettings[phaseName], config.adapters);
+    }
+  }
+  let agentSettings = savedAgentSettings ?? configuredAgentSettings;
+  let engineOverrides = {};
+  if (args.overrideEngine) {
+    if (!savedAgentSettings) {
+      throw new Error('--override-engine requires saved agent settings from an earlier run.');
+    }
+    ({ agentSettings, overrides: engineOverrides } = overrideSavedEngines(
+      savedAgentSettings,
+      { engine: args.engine, model: args.model, effort: args.effort },
+      config.adapters,
+    ));
+    if (Object.keys(engineOverrides).length > 0) {
+      const engineOverride = {
+        at: new Date().toISOString(),
+        engine: args.engine,
+        phases: engineOverrides,
+      };
+      await state.record({
+        agentSettings,
+        engineOverrides: [...(state.data.engineOverrides ?? []), engineOverride],
+      });
+      log('  resumed engine override:');
+      for (const [phaseName, override] of Object.entries(engineOverrides)) {
+        log(`    ${phaseName}: ${describeAgent(override.from)} → ${describeAgent(override.to)}`);
+      }
+    }
+  } else if (!savedAgentSettings) {
+    const configOverrides =
+      args.resume && args.config
+        ? [...(state.data.configOverrides ?? []), configOverrideRecord(config, resolve(cwd, args.config))]
+        : state.data.configOverrides;
+    await state.record({ agentSettings, ...(configOverrides ? { configOverrides } : {}) });
+  }
+  return { agentSettings, engineOverrides };
+}
+
+async function prepareWorktree({ args, config, state, rootGit, repoRoot, slug, branch, baseBranch, task, taskFile }) {
+  const savedWorktree = args.resume
+    ? await resumedWorktree(rootGit, repoRoot, branch, state.data.worktree, { dryRun: args.dryRun })
+    : null;
+  const { worktree, created, worktreeCreated, willCreate } = savedWorktree
+    ? { worktree: savedWorktree, created: false, worktreeCreated: false, willCreate: false }
+    : args.dryRun
+      ? { ...(await planWorktree(rootGit, config, slug, branch, repoRoot)), created: false, worktreeCreated: false }
+      : {
+          ...(await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch, { resume: args.resume })),
+          willCreate: false,
+        };
+  const worktreeGit = new GitFacade(worktree);
+  const gitCommonDir = args.dryRun ? null : resolve(worktree, await worktreeGit.commonDir());
+  const ownsWorktree = !savedWorktree
+    ? worktreeCreated
+    : state.data.worktreeCreated === true && (await samePath(savedWorktree, state.data.worktree));
+  await state.record({ worktree, branch, baseBranch, worktreeCreated: ownsWorktree });
+  await state.saveManifest({
+    runId: state.data.runId,
+    name: state.data.name,
+    task: task ?? null,
+    taskFile,
+    branch,
+    baseBranch,
+    repoRoot,
+    worktree,
+    worktreeCreated: ownsWorktree,
+    snapshot: 'snapshot.json',
+  });
+  if (args.baseBranch && !created) {
+    log(`  note: branch "${branch}" already has a worktree or exists; --base-branch has no effect on this run.`);
+  }
+
+  // The agent's writable set: its checkout, the run directory it must write the
+  // verdict into, and the task-file directory when the file is outside the
+  // agent's checkout. Same-repository task files retain their source path, so
+  // their containing directory must be granted explicitly in worktree mode.
+  const taskFileGit = taskFile ? new GitFacade(dirname(taskFile)) : null;
+  const taskFileRepo = taskFileGit ? await taskFileGit.toplevel().catch(() => null) : null;
+  const taskFileAccessDir = taskFileRepo === repoRoot ? dirname(taskFile) : taskFileRepo;
+
+  const artifactDirs = [state.dir];
+  if (taskFileAccessDir && !artifactDirs.includes(taskFileAccessDir)) artifactDirs.push(taskFileAccessDir);
+
+  const remote = config.remote ?? (await rootGit.defaultRemote()) ?? 'origin';
+  if (config.remote && !(await rootGit.remoteExists(config.remote))) {
+    throw new Error(`Configured remote "${config.remote}" does not exist in ${repoRoot}.`);
+  }
+
+  return { worktree, created, worktreeCreated, willCreate, worktreeGit, gitCommonDir, artifactDirs, remote };
+}
+
+function startRenderer({ kind, args, config, state, network, summary = undefined, quiet, progressOutput }) {
+  if (args.dryRun) return null;
+  if (kind === 'quiet') {
+    if (!quiet.enabled) return null;
+    const renderer = createQuietRenderer({
+      heartbeatMs: quiet.heartbeatMs,
+      output: progressOutput,
+      network: () => network.current(state.data.phaseStartedAt),
+    });
+    setRenderer(renderer);
+    return renderer;
+  }
+  if (quiet.enabled || progressOutput || !tuiEnabled({ isTTY: process.stdout.isTTY, noTui: args.noTui })) return null;
+  const renderer = createTuiRenderer({ config, state, summary });
+  setRenderer(renderer);
+  return renderer;
+}
+
+async function reportRun({ summary, network, state, stopRenderer }) {
+  if (summary.stalled) {
+    const reason = network.failure(summary.stalled.phase, state.data.phaseStartedAt);
+    if (reason) summary.stalled.reason = reason;
+  }
+  // Keep the last entered phase and its start time for completed or stalled runs.
+  await state.record({
+    status: summary.stalled ? 'stalled' : 'completed',
+    ...(summary.stalled ? { stalled: summary.stalled } : {}),
+  });
+  stopRenderer();
+  report(summary, formatFindings);
+}
+
+export async function runLoop(options = {}) {
+  const { args, confirmInput = null, terminalOpener = openTerminalInput } = options;
+  const cwd = args.cwd ?? process.cwd();
+  const rootGit = new GitFacade(cwd);
+  const repoRoot = await rootGit.toplevel();
+  const operatorNote = await resolveOperatorNote(args, cwd);
+  const config = await resolveRunConfig(args, repoRoot, cwd);
 
   let task = args.task ?? null;
   let rawTaskFile = args.taskFile ?? null;
@@ -681,66 +821,44 @@ export async function runLoop(options = {}) {
   });
 
   let runStarted = false;
+  // A minimal runtime covers terminal failures before the full phase context
+  // exists, such as agent-setting or worktree preparation errors.
+  /** @type {any} */
+  let hookCtx = {
+    config,
+    state,
+    repoRoot,
+    cwd,
+    git: rootGit,
+    dryRun: Boolean(args.dryRun),
+  };
   // Whichever alternate renderer (quiet or TUI) is live; stopped exactly once.
   let activeRenderer = null;
+  const stopActiveRenderer = () => {
+    if (!activeRenderer) return;
+    const renderer = activeRenderer;
+    activeRenderer = null;
+    try {
+      renderer.stop();
+    } finally {
+      resetRenderer();
+    }
+  };
   try {
-    const persistedName = args.resume ? state.data.name : null;
-    if (persistedName && args.name && slugFor(args.name) !== persistedName) {
-      throw new Error(`Saved run used identity "${persistedName}"; cannot resume with --name "${args.name}".`);
-    }
-    const persistedTaskFile = args.resume ? state.data.taskFile : null;
-    const taskPathInRunDir = rawTaskFile === '-' ? join(state.dir, 'task.md') : null;
-    const intendedTaskFile = taskPathInRunDir ?? taskFile;
-    if (persistedTaskFile && intendedTaskFile && intendedTaskFile !== persistedTaskFile) {
-      throw new Error(
-        `Saved run used task file "${persistedTaskFile}"; cannot resume with --task-file "${intendedTaskFile}".`,
-      );
-    }
-    const persistedTask = args.resume ? (state.data.task ?? null) : null;
-    if (args.resume && args.task != null && args.task !== persistedTask) {
-      throw new Error(`Saved run used task "${persistedTask ?? ''}"; cannot resume with --task "${args.task}".`);
-    }
-
-    if (args.resume) {
-      if (!taskFile && persistedTaskFile) taskFile = persistedTaskFile;
-      if (task == null && persistedTask != null) task = persistedTask;
-    }
-
-    const requestedPreset = args.preset ?? config.preset ?? null;
-    const configuredPreset = typeof requestedPreset === 'string' && requestedPreset.trim() ? requestedPreset : null;
-    const hasSavedPreset = args.resume && Object.hasOwn(state.data, 'preset');
-    const savedPreset =
-      hasSavedPreset && typeof state.data.preset === 'string' && state.data.preset.trim()
-        ? state.data.preset
-        : hasSavedPreset
-          ? null
-          : undefined;
-    if (hasSavedPreset && args.preset !== undefined && configuredPreset !== savedPreset) {
-      throw new Error(
-        `Saved run used preset "${savedPreset ?? ''}"; cannot resume with --preset "${args.preset}". Start a new run instead.`,
-      );
-    }
-    const preset = hasSavedPreset ? savedPreset : configuredPreset;
-    const presetResolutionCwd = args.resume && typeof state.data.presetCwd === 'string' ? state.data.presetCwd : cwd;
-    const presetPromptDir = await resolvePresetPromptDir(preset, { cwd: presetResolutionCwd });
-
-    const persistedBranch = args.resume ? state.data.branch : null;
-    if (persistedBranch && args.branch && args.branch !== persistedBranch) {
-      throw new Error(
-        `Saved run used branch "${persistedBranch}"; cannot resume with --branch "${args.branch}". Start a new run instead of resuming with a different branch.`,
-      );
-    }
-    const branch = persistedBranch ?? configuredBranch;
-    const persistedBaseBranch = args.resume ? state.data.baseBranch : null;
-    if (persistedBaseBranch && args.baseBranch && args.baseBranch !== persistedBaseBranch) {
-      throw new Error(
-        `Saved run used base branch "${persistedBaseBranch}"; cannot resume with --base-branch "${args.baseBranch}". Start a new run instead of resuming with a different base.`,
-      );
-    }
-    const baseBranch = persistedBaseBranch ?? args.baseBranch ?? config.baseBranch;
-    if (args.baseBranch && !(await rootGit.localBranchExists(baseBranch))) {
-      throw new Error(`--base-branch "${baseBranch}" does not exist locally. Fetch or check it out first.`);
-    }
+    const identity = await resolveRunIdentity({
+      args,
+      config,
+      state,
+      cwd,
+      rootGit,
+      task,
+      taskFile,
+      rawTaskFile,
+      configuredBranch,
+    });
+    task = identity.task;
+    taskFile = identity.taskFile;
+    const { taskPathInRunDir, preset, presetResolutionCwd, presetPromptDir, branch, baseBranch } = identity;
 
     if (!args.yes && !args.dryRun) {
       await ensureConfirmationAvailable(confirmInput, terminalOpener);
@@ -765,102 +883,11 @@ export async function runLoop(options = {}) {
     }
     await state.record({ status: 'running', preset, presetCwd: preset ? presetResolutionCwd : null });
     runStarted = true;
-    const configuredAgentSettings = Object.fromEntries(
-      agentPhases(config).map((phase) => [phase.name, resolvePhaseAgent(config, phase)]),
-    );
-    const savedAgentSettings = args.resume && !args.config ? state.data.agentSettings : null;
-    if (savedAgentSettings) {
-      for (const phaseName of Object.keys(configuredAgentSettings)) {
-        if (!savedAgentSettings[phaseName]) {
-          throw new Error(
-            `Saved run settings do not include agent phase "${phaseName}"; start a new run instead of resuming with a different phase list.`,
-          );
-        }
-        validateAgent(savedAgentSettings[phaseName], config.adapters);
-      }
-    }
-    let agentSettings = savedAgentSettings ?? configuredAgentSettings;
-    let engineOverrides = {};
-    if (args.overrideEngine) {
-      if (!savedAgentSettings) {
-        throw new Error('--override-engine requires saved agent settings from an earlier run.');
-      }
-      ({ agentSettings, overrides: engineOverrides } = overrideSavedEngines(
-        savedAgentSettings,
-        { engine: args.engine, model: args.model, effort: args.effort },
-        config.adapters,
-      ));
-      if (Object.keys(engineOverrides).length > 0) {
-        const engineOverride = {
-          at: new Date().toISOString(),
-          engine: args.engine,
-          phases: engineOverrides,
-        };
-        await state.record({
-          agentSettings,
-          engineOverrides: [...(state.data.engineOverrides ?? []), engineOverride],
-        });
-        log('  resumed engine override:');
-        for (const [phaseName, override] of Object.entries(engineOverrides)) {
-          log(`    ${phaseName}: ${describeAgent(override.from)} → ${describeAgent(override.to)}`);
-        }
-      }
-    } else if (!savedAgentSettings) {
-      const configOverrides =
-        args.resume && args.config
-          ? [...(state.data.configOverrides ?? []), configOverrideRecord(config, resolve(cwd, args.config))]
-          : state.data.configOverrides;
-      await state.record({ agentSettings, ...(configOverrides ? { configOverrides } : {}) });
-    }
 
-    const savedWorktree = args.resume
-      ? await resumedWorktree(rootGit, repoRoot, branch, state.data.worktree, { dryRun: args.dryRun })
-      : null;
-    const { worktree, created, worktreeCreated, willCreate } = savedWorktree
-      ? { worktree: savedWorktree, created: false, worktreeCreated: false, willCreate: false }
-      : args.dryRun
-        ? { ...(await planWorktree(rootGit, config, slug, branch, repoRoot)), created: false, worktreeCreated: false }
-        : {
-            ...(await setupWorktree(rootGit, config, slug, branch, repoRoot, baseBranch, { resume: args.resume })),
-            willCreate: false,
-          };
-    const worktreeGit = new GitFacade(worktree);
-    const gitCommonDir = args.dryRun ? null : resolve(worktree, await worktreeGit.commonDir());
-    const ownsWorktree = !savedWorktree
-      ? worktreeCreated
-      : state.data.worktreeCreated === true && (await samePath(savedWorktree, state.data.worktree));
-    await state.record({ worktree, branch, baseBranch, worktreeCreated: ownsWorktree });
-    await state.saveManifest({
-      runId: state.data.runId,
-      name: state.data.name,
-      task: task ?? null,
-      taskFile,
-      branch,
-      baseBranch,
-      repoRoot,
-      worktree,
-      worktreeCreated: ownsWorktree,
-      snapshot: 'snapshot.json',
-    });
-    if (args.baseBranch && !created) {
-      log(`  note: branch "${branch}" already has a worktree or exists; --base-branch has no effect on this run.`);
-    }
+    const { agentSettings, engineOverrides } = await resolveAgentSettings({ args, config, state, cwd });
+    const { worktree, created, worktreeCreated, willCreate, worktreeGit, gitCommonDir, artifactDirs, remote } =
+      await prepareWorktree({ args, config, state, rootGit, repoRoot, slug, branch, baseBranch, task, taskFile });
 
-    // The agent's writable set: its checkout, the run directory it must write the
-    // verdict into, and the task-file directory when the file is outside the
-    // agent's checkout. Same-repository task files retain their source path, so
-    // their containing directory must be granted explicitly in worktree mode.
-    const taskFileGit = taskFile ? new GitFacade(dirname(taskFile)) : null;
-    const taskFileRepo = taskFileGit ? await taskFileGit.toplevel().catch(() => null) : null;
-    const taskFileAccessDir = taskFileRepo === repoRoot ? dirname(taskFile) : taskFileRepo;
-
-    const artifactDirs = [state.dir];
-    if (taskFileAccessDir && !artifactDirs.includes(taskFileAccessDir)) artifactDirs.push(taskFileAccessDir);
-
-    const remote = config.remote ?? (await rootGit.defaultRemote()) ?? 'origin';
-    if (config.remote && !(await rootGit.remoteExists(config.remote))) {
-      throw new Error(`Configured remote "${config.remote}" does not exist in ${repoRoot}.`);
-    }
     const ctx = {
       config,
       worktree,
@@ -883,20 +910,14 @@ export async function runLoop(options = {}) {
       activeProcessPath: join(state.dir, 'active-command.json'),
       network,
     };
+    hookCtx = ctx;
 
     // Quiet goes in before setup: `npm ci` and friends are the noisiest output
     // of a fresh run. Dry runs keep plain output — their rendered prompts are
     // the point.
     const quiet = resolveQuiet(args, config);
     const progressOutput = getProgressOutput();
-    if (!args.dryRun && quiet.enabled) {
-      activeRenderer = createQuietRenderer({
-        heartbeatMs: quiet.heartbeatMs,
-        output: progressOutput,
-        network: () => network.current(state.data.phaseStartedAt),
-      });
-      setRenderer(activeRenderer);
-    }
+    activeRenderer = startRenderer({ kind: 'quiet', args, config, state, network, quiet, progressOutput });
 
     const resumeSetup = args.resume && state.data.stalled?.phase === 'setup' && state.data.network?.source === 'setup';
     if ((worktreeCreated || willCreate || resumeSetup) && config.setup.length) {
@@ -977,26 +998,8 @@ export async function runLoop(options = {}) {
       pullRequest: state.data.pullRequest ?? state.manifestMetadata.pullRequest ?? null,
     };
 
-    if (
-      !args.dryRun &&
-      !quiet.enabled &&
-      !progressOutput &&
-      tuiEnabled({ isTTY: process.stdout.isTTY, noTui: args.noTui })
-    ) {
-      activeRenderer = createTuiRenderer({ config, state, summary });
-      setRenderer(activeRenderer);
-    }
-
-    const runAgentOp = (phase, ctx, variables) =>
-      runAgent(phase, ctx, variables, {
-        fileExists,
-        gitMetadataMount,
-        manifestEntry,
-        networkError,
-        phaseInvocation,
-        recordManifest,
-        tee,
-      });
+    activeRenderer =
+      startRenderer({ kind: 'tui', args, config, state, network, summary, quiet, progressOutput }) ?? activeRenderer;
 
     const operations = /** @satisfies {Operations} */ ({
       budgetStatus,
@@ -1005,9 +1008,8 @@ export async function runLoop(options = {}) {
       markStalledManifest,
       recordBudgetStall,
       recordManifest,
-      runAgent: runAgentOp,
-      runEvidence: (phase, ctx, variables, options) =>
-        runEvidence(phase, ctx, variables, options, { manifestEntry, recordManifest, runAgent: runAgentOp, tee }),
+      runAgent,
+      runEvidence,
       runGate,
       runPublish,
       withRetries,
@@ -1033,23 +1035,16 @@ export async function runLoop(options = {}) {
         ctx,
         manifestEntry(error.phase, ctx, { status: 'stalled', failure: { reason: error.message } }),
       );
+      const outcome = await recordRunIncident(ctx, {
+        phase: error.phase.name,
+        reason: error.message,
+        kind: 'failure',
+        taskFile: summary.taskFile,
+      });
+      if (outcome?.error) log(`  decision hook: ${outcome.error}`);
     });
 
-    if (summary.stalled) {
-      const reason = network.failure(summary.stalled.phase, state.data.phaseStartedAt);
-      if (reason) summary.stalled.reason = reason;
-    }
-    // Keep the last entered phase and its start time for completed or stalled runs.
-    await state.record({
-      status: summary.stalled ? 'stalled' : 'completed',
-      ...(summary.stalled ? { stalled: summary.stalled } : {}),
-    });
-    if (activeRenderer) {
-      activeRenderer.stop();
-      resetRenderer();
-      activeRenderer = null;
-    }
-    report(summary, formatFindings);
+    await reportRun({ summary, network, state, stopRenderer: stopActiveRenderer });
     return summary;
   } catch (error) {
     // A crash also retains the phase that was running for later inspection.
@@ -1060,13 +1055,19 @@ export async function runLoop(options = {}) {
           ...(error.networkStall ? { stalled: error.networkStall } : {}),
         })
         .catch(() => {});
+      if (hookCtx) {
+        const outcome = await recordRunIncident(hookCtx, {
+          phase: state.data.currentPhase ?? error.phase?.name,
+          reason: error.message ?? String(error),
+          error,
+          kind: 'failure',
+        });
+        if (outcome?.error) log(`  decision hook: ${outcome.error}`);
+      }
     }
     throw error;
   } finally {
-    if (activeRenderer) {
-      activeRenderer.stop();
-      resetRenderer();
-    }
+    stopActiveRenderer();
     await state.release();
   }
 }

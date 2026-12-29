@@ -64,6 +64,8 @@ Phases pass work to each other through files, not shared agent sessions. A revie
 
 Optionally, a repeated-blocker judge can stop a review/address deadlock as soon as every blocker in a new round repeats one from the prior round. See [the judge guide](docs/judge.md).
 
+An opt-in decision hook can spool stalled, ambiguous, and failed runs for an operator decision inbox. See [the decision hook guide](docs/decision-hook.md).
+
 Every real run also records what it needs to be audited: repository SHAs, hashes of the rendered prompts and configuration, gate receipts, verdict binding, and phase artifacts, all in the run manifest. See [`docs/loop.md`](docs/loop.md) for the full guide, the manifest schema, and the verdict contract.
 
 ## Configuration

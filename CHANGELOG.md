@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-29
+
+### Added
+
+- Add an opt-in decision hook for stalled runs and ambiguous instructions
+
+### Fixed
+
+- Scope network-loss detection for `gemini` and `agy` to each engine's own error and failed result events (and plain-text lines), so assistant text, echoed prompts, and tool output no longer trigger false "network lost" states
+- Acquire a run lock with `processIdentity: null` and a one-time warning when the OS process-identity probe fails, instead of refusing to start; competing runs are still blocked while the PID exists and `aloop cancel` still refuses to signal it
+- Exclude `docs/evidence` from the published npm package
+- Read runs concurrently in `aloop list` (preserving order) and poll process existence in `waitForProcessesToStop` without re-probing process identity on every poll (re-probing before reporting a process still alive)
+- Fix `docs/architecture.md` to describe the macOS `proc_pidinfo` via `osascript` process-identity probe and `darwin-start:` format
+
 ## [0.16.2] - 2026-12-24
 
 ### Security
@@ -16,9 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.16.1] - 2026-12-22
 
 ### Changed
+
 - Contributing guidelines now ask contributors to open an issue rather than a pull request
 
 ### Fixed
+
 - Reviewer verdict writing is now more robust
 
 ## [0.16.0] - 2026-12-18

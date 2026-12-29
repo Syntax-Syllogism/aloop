@@ -115,7 +115,7 @@ aloop cancel my-spec
 aloop cancel my-spec --json
 ```
 
-`cancel` works only on an active run. It stops the runner and its recorded command, including its process group where supported. For hermetic phases it also removes the named container and verifies that the runtime reports it gone. It then records `status: "cancelled"` and `cancelReason: "cancelled by operator"` and releases the run lock. If termination doesn't finish, the command fails and keeps the lock, so a process that's still running can't be mistaken for a cancelled one. The run directory, manifest, logs, and worktree are kept for inspection.
+`cancel` works only on an active run. It stops the runner and its recorded command, including its process group where supported. For hermetic phases it also removes the named container and verifies that the runtime reports it gone. It then records `status: "cancelled"` and `cancelReason: "cancelled by operator"` and releases the run lock. When the [decision hook](decision-hook.md) is enabled, it also closes the run's open incidents with an `abandoned` resolution. If termination doesn't finish, the command fails and keeps the lock, so a process that's still running can't be mistaken for a cancelled one. If the process identity couldn't be verified when the lock was taken, cancel refuses to signal the process, keeps the lock, and reports that it has no verified identity. See [Process identity](platform.md#process-identity). The run directory, manifest, logs, and worktree are kept for inspection.
 
 ## Cleaning completed runs
 

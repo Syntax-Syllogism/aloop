@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   JUDGE_CONTEXT,
@@ -8,6 +10,7 @@ import {
   describeJudgeEntry,
   judgeBlockers,
   parseSystemOneResponse,
+  readResponse,
   renderFinding,
 } from '../src/judge.mjs';
 
@@ -108,6 +111,26 @@ test('Laya System One shim uses the direct SDK and preserves the System One enve
   assert.match(shim, /laya\.load\(args\.repo\)/);
   assert.match(shim, /model\.predict\(request\['state'\], request\['questions'\]\)/);
   assert.match(shim, /json\.dump\(.+, sys\.stdout\)/);
+});
+
+test('readResponse returns null for missing files and rethrows other read errors', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'judge-read-response-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const responsePath = join(dir, 'response.txt');
+  await writeFile(responsePath, '{"verdict":"APPROVED"}\n');
+  assert.equal(await readResponse(responsePath), '{"verdict":"APPROVED"}\n');
+  assert.equal(await readResponse(join(dir, 'missing.txt')), null);
+  let caught;
+  try {
+    await readResponse(dir);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof Error);
+  assert.equal(caught.name, 'Error');
+  assert.equal(caught.code, 'EISDIR');
+  assert.equal(/** @type {{ syscall?: string }} */ (caught).syscall, 'read');
+  assert.equal(caught.message, 'EISDIR: illegal operation on a directory, read');
 });
 
 test('judge decisions and review overrides render as one log line each', () => {

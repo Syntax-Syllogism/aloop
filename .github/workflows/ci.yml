@@ -14,6 +14,9 @@ on:
     branches: ['master']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -25,21 +28,27 @@ jobs:
       RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
 
   ci:
-    name: CI Checks
+    name: CI Checks (Node ${{ matrix.node }})
     needs: choose-runner
     if: '!cancelled()'
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on || '"ubuntu-latest"') }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          cache: npm
+          node-version: ${{ matrix.node }}
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
         run: npm ci
@@ -63,7 +72,7 @@ jobs:
         if: failure() && steps.e2e.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-linux
+          name: e2e-linux-node${{ matrix.node }}
           include-hidden-files: true
           path: |
             ${{ runner.temp }}/e2e
@@ -83,12 +92,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       # GitHub's Windows runners ship Git for Windows, which puts sh.exe on PATH
       # in more than one place (both Git\usr\bin and Git\bin) — exactly the
@@ -123,8 +134,12 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      # Node runs one test file at a time on the two-CPU hosted Windows runners.
+      # Running two cut the median suite time from 353.7s to 255.7s over three
+      # paired runs. Self-hosted runners keep Node's default. Call npm.cmd:
+      # PowerShell's npm.ps1 shim can swallow the `--`.
       - name: Test full suite
-        run: npm test
+        run: npm.cmd test -- ${{ runner.environment == 'github-hosted' && '--test-concurrency=2' || '' }}
 
       - run: npm run test:quarantined
         continue-on-error: true
@@ -154,6 +169,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: node .github/scripts/check-public-tree.mjs
 
   hermetic-linux:
@@ -167,10 +184,12 @@ jobs:
       ALOOP_HERMETIC_IMAGE: aloop-hermetic-ci:local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
       - name: Install dependencies
         run: npm ci
       - name: Build and verify runtime image

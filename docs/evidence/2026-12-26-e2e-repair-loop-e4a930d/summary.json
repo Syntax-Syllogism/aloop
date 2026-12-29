@@ -1,0 +1,27 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "repair-loop",
+  "startedAt": "2026-12-26T08:08:18.500Z",
+  "finishedAt": "2026-12-26T08:08:29.544Z",
+  "commit": "e4a930dd314c20270925cfc7360925e366562966",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Run completes",
+      "outcome": "passed"
+    },
+    {
+      "name": "Two review rounds completed",
+      "outcome": "passed"
+    },
+    {
+      "name": "Address commits the fix",
+      "outcome": "passed"
+    },
+    {
+      "name": "Final verdict approves HEAD",
+      "outcome": "passed"
+    }
+  ]
+}

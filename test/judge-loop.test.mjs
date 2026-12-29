@@ -88,3 +88,28 @@ test('runner resumes with a cached same-SHA judgement without invoking a broken 
   );
   assert.equal(resumed.stalled.reason, 'repeated blockers');
 });
+
+test('runner records (none) when a judge decision matches no findings', async () => {
+  const { root, taskFile, bin } = await judgeFixture({ judge: 'none' });
+  const summary = await withFixturePath(bin, () => runLoop({ args: { taskFile, cwd: root, yes: true } }));
+  assert.equal(summary.stalled.reason, 'round cap reached');
+  const manifest = await manifestFor(summary);
+  const entry = manifest.phases.find((phase) => phase.role === 'judge');
+  assert.deepEqual(entry.decision.matches, []);
+  assert.deepEqual(entry.decision.unmatched, [0]);
+  assert.equal(entry.decision.repeated, false);
+  assert.equal(entry.matchSummary, '(none)');
+});
+
+test('runner includes judge match probabilities in the recorded summary and output', async () => {
+  const { root, taskFile, bin } = await judgeFixture({ judge: 'probability' });
+  const summary = await withFixturePath(bin, () => runLoop({ args: { taskFile, cwd: root, yes: true } }));
+  assert.equal(summary.stalled.reason, 'repeated blockers');
+  const manifest = await manifestFor(summary);
+  const entry = manifest.phases.find((phase) => phase.role === 'judge');
+  assert.deepEqual(entry.decision.matches, [{ current: 0, previous: 0, probability: 0.75 }]);
+  assert.equal(entry.decision.repeated, true);
+  const expected = 'src/a.mjs:2 — authorization remains missing ↔ src/a.mjs:1 — missing authorization (0.75)';
+  assert.equal(entry.matchSummary, expected);
+  assert.equal(summary.stalled.output, expected);
+});

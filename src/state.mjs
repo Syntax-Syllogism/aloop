@@ -55,6 +55,7 @@ function validateSchema(data, source) {
 
 /** @type {string | undefined} */
 let ownProcessIdentity;
+let warnedUnverifiedOwnIdentity = false;
 
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 160, 320, 640];
@@ -203,13 +204,28 @@ export class RunState {
     }
   }
 
-  static async acquireLock(dir, runId, runtimes = new Set(['docker', 'podman']), { recover = true } = {}) {
+  static async acquireLock(
+    dir,
+    runId,
+    runtimes = new Set(['docker', 'podman']),
+    { recover = true, readProcessIdentity = processIdentity, warn = console.warn } = {},
+  ) {
     const path = join(dir, 'lock');
     // This process's identity never changes, so probe it once. On Windows each
     // probe is a PowerShell launch that can take seconds on a busy machine.
-    ownProcessIdentity ??= processIdentity(process.pid) ?? undefined;
-    const identity = ownProcessIdentity ?? null;
-    if (identity === null) throw new Error('Cannot acquire the run lock because this process identity is unavailable.');
+    let identity;
+    if (readProcessIdentity === processIdentity) {
+      ownProcessIdentity ??= processIdentity(process.pid) ?? undefined;
+      identity = ownProcessIdentity ?? null;
+    } else {
+      identity = readProcessIdentity(process.pid) ?? null;
+    }
+    if (identity === null && !warnedUnverifiedOwnIdentity) {
+      warnedUnverifiedOwnIdentity = true;
+      warn(
+        'Warning: Could not verify this process identity. Acquiring an unverified run lock; cancel will refuse to signal this process.',
+      );
+    }
     const lockToken = {
       pid: process.pid,
       processIdentity: identity,

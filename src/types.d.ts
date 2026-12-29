@@ -250,11 +250,20 @@ export interface EvidenceResult {
   replacesSha?: string;
 }
 
+export interface DecisionHookConfig {
+  enabled: true;
+  spool: string;
+  bin: string;
+  timeoutMs: number;
+  repo?: string;
+}
+
 export interface Config {
   baseBranch: string;
   branchPrefix: string;
   remote: string | null;
   adapters: Record<string, Adapter>;
+  decisionHook?: DecisionHookConfig | null;
   judge: JudgeConfig | null;
   judges: Record<string, JudgeConfig>;
   engines: Record<string, EngineEntry> & { default: Engine };

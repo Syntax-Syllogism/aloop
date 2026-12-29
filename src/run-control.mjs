@@ -1,9 +1,17 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { signalProcessGroup } from './command.mjs';
+import { recordRunResolution } from './decision-hook.mjs';
 import { assertConfiguredRuntime, hermeticRuntimes, removeHermeticContainer } from './hermetic.mjs';
 import { operationalContext } from './operational-context.mjs';
-import { hasUnverifiedProcessIdentity, isActiveProcessAlive, isProcessAlive, readActiveProcess } from './run-lock.mjs';
+import {
+  hasUnverifiedProcessIdentity,
+  isActiveProcessAlive,
+  isProcessAlive,
+  isProcessGroupAlive,
+  pidExists,
+  readActiveProcess,
+} from './run-lock.mjs';
 import { readRun } from './run-read.mjs';
 import { RunState, slugFor } from './state.mjs';
 
@@ -61,6 +69,11 @@ export async function cancelRun(name, options = {}) {
   // overwritten by a final command/phase save from the cancelled run.
   const state = await RunState.open(context.runsDir, slug, {}, { resume: true, lock: false });
   await state.record({ status: 'cancelled', cancelledAt, cancelReason: 'cancelled by operator' });
+  const resolution = await recordRunResolution(
+    { config: context.config, state, repoRoot: state.data.repoRoot ?? context.repoRoot },
+    { outcome: 'abandoned', reason: 'run cancelled by operator' },
+  );
+  if (resolution?.error) console.warn(`decision hook: ${resolution.error}`);
 
   if (run.lock.owner) {
     await RunState.releaseLock(run.summary.runDir, run.lock.owner);
@@ -86,17 +99,48 @@ function signalProcess(target, signal) {
   }
 }
 
-async function waitForProcessesToStop(targets, timeoutMs) {
+function targetExists(target, exists) {
+  if (exists) return exists(target);
+  const identity = target?.processIdentity;
+  if (
+    (identity === undefined || hasUnverifiedProcessIdentity(identity)) &&
+    isProcessGroupAlive(target?.processGroupId)
+  ) {
+    return true;
+  }
+  return Number.isInteger(target?.pid) && target.pid > 0 && pidExists(target.pid);
+}
+
+/**
+ * Wait for watched targets to stop. Probes identity once per target up front,
+ * polls with cheap PID/process-group existence checks, and re-probes identity
+ * before reporting any target still alive so a reused PID does not count.
+ */
+export async function waitForProcessesToStop(
+  targets,
+  timeoutMs,
+  { probe = undefined, exists = undefined, pollMs = 50 } = {},
+) {
+  const isAlive = probe
+    ? (target) => isActiveProcessAlive(target, { probe })
+    : (target) => isActiveProcessAlive(target);
   const watched = targets.filter(
     ({ pid, processGroupId }) =>
       (Number.isInteger(processGroupId) && processGroupId > 0 && processGroupId !== process.pid) ||
       (Number.isInteger(pid) && pid > 0 && pid !== process.pid),
   );
+  let remaining = watched.filter(isAlive);
+  if (!remaining.length) return true;
   const deadline = Date.now() + timeoutMs;
-  while (watched.some(isActiveProcessAlive) && Date.now() < deadline) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+  let waited = false;
+  while (Date.now() < deadline) {
+    waited = true;
+    const delayMs = Math.min(pollMs, Math.max(0, deadline - Date.now()));
+    await new Promise((resolveWait) => setTimeout(resolveWait, delayMs));
+    remaining = remaining.filter((target) => targetExists(target, exists));
+    if (!remaining.length) return true;
   }
-  return !watched.some(isActiveProcessAlive);
+  return waited ? !remaining.some(isAlive) : false;
 }
 
 async function discoverActiveProcess(runDir, runner) {

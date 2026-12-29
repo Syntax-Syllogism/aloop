@@ -214,6 +214,7 @@ export default {
   branchPrefix: 'feat/',
   remote: 'origin',
   adapters: {},
+  decisionHook: null, // opt-in incident spool, see Decision hook
   engines: {
     default: { name: 'claude', effort: 'high' },
     review: { name: 'codex', effort: 'high' },
@@ -249,6 +250,12 @@ The chosen preset is saved in `state.json` and reused by `--resume`. For an exte
 ### Terminal output
 
 `quiet` and `heartbeatMinutes` set the default output mode. See [Quiet mode](#quiet-mode). `heartbeatMinutes` must be a nonnegative number.
+
+### Decision hook
+
+`decisionHook` is an opt-in incident spool for stalled runs, gate dead ends, ambiguous task instructions, and terminal failures. It is `null` by default. See [Decision hook](decision-hook.md) for configuration, inbox consultation, incident and resolution record schemas, and failure handling.
+
+Like `quiet` and `heartbeatMinutes`, `decisionHook` is per-invocation and excluded from the run's configuration hash, so toggling it between a run and its `--resume` isn't a configuration change.
 
 ### Phase order checks
 

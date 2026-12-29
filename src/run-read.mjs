@@ -248,6 +248,8 @@ export async function readRun(runsDir, slug, { ignoreOwnerToken = undefined } = 
   };
 }
 
+const READ_RUNS_CONCURRENCY = 4;
+
 async function readRuns(runsDir) {
   let entries;
   try {
@@ -256,13 +258,22 @@ async function readRuns(runsDir) {
     if (error.code === 'ENOENT') return [];
     throw error;
   }
-  const runs = [];
-  for (const entry of entries
+  const directories = entries
     .filter((candidate) => candidate.isDirectory())
-    .sort((a, b) => a.name.localeCompare(b.name))) {
-    const run = await readRun(runsDir, entry.name);
-    if (run) runs.push(run);
-  }
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const results = new Array(directories.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(READ_RUNS_CONCURRENCY, directories.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < directories.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await readRun(runsDir, directories[index].name);
+      }
+    }),
+  );
+  const runs = results.filter(Boolean);
   return runs.sort(({ summary: a }, { summary: b }) =>
     (b.updatedAt ?? b.startedAt ?? '').localeCompare(a.updatedAt ?? a.startedAt ?? ''),
   );

@@ -37,9 +37,10 @@ export function hashText(text) {
   return sha256(String(text));
 }
 
-// Terminal-display settings are per-invocation, not run identity: toggling
-// quiet between a run and its `--resume` must not read as a config change.
-const DISPLAY_ONLY_KEYS = ['quiet', 'heartbeatMinutes'];
+// Terminal-display settings and opt-in incident reporting are per-invocation,
+// not run identity: toggling quiet or decisionHook must not read as a config
+// change on --resume.
+const DISPLAY_ONLY_KEYS = ['quiet', 'heartbeatMinutes', 'decisionHook'];
 
 export function hashConfig(config) {
   const hashed =

@@ -251,6 +251,54 @@ test('Claude prose and successful results do not count as network diagnostics', 
   }
 });
 
+test('Gemini and agy prose, echoed prompts, and tool output do not count as network diagnostics', async () => {
+  const cases = [
+    ['gemini', { type: 'message', role: 'assistant', content: 'Could not resolve host' }, false],
+    ['gemini', { type: 'message', role: 'user', content: 'EAI_AGAIN' }, false],
+    [
+      'gemini',
+      { type: 'tool_result', status: 'error', error: { message: 'Could not resolve host' }, output: 'EAI_AGAIN' },
+      false,
+    ],
+    ['gemini', { type: 'result', status: 'success', error: { message: 'EAI_AGAIN' } }, false],
+    ['gemini', { type: 'result', error: { message: 'Could not resolve host' } }, true],
+    ['gemini', { type: 'error', message: 'Could not resolve host' }, true],
+    ['gemini', { type: 'result', status: 'error', error: { message: 'EAI_AGAIN' } }, true],
+    ['gemini', 'Could not resolve host', true],
+    [
+      'agy',
+      { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Could not resolve host' } },
+      false,
+    ],
+    ['agy', { event: 'step_update', step_update: { step_type: 'user_input', text: 'EAI_AGAIN' } }, false],
+    [
+      'agy',
+      {
+        event: 'step_update',
+        step_update: { step_type: 'tool', state: 'DONE', tool_info: { error: 'Could not resolve host' } },
+      },
+      false,
+    ],
+    [
+      'agy',
+      { event: 'step_update', step_update: { step_type: 'tool', state: 'DONE', tool_info: { output: 'EAI_AGAIN' } } },
+      false,
+    ],
+    ['agy', { event: 'result', result: { status: 'SUCCESS', error: 'Could not resolve host' } }, false],
+    ['agy', { event: 'result', result: { error: 'EAI_AGAIN' } }, false],
+    ['agy', { event: 'result', result: { status: 'ERROR', error: 'EAI_AGAIN' } }, true],
+    ['agy', 'EAI_AGAIN', true],
+  ];
+  for (const [engine, event, diagnostic] of cases) {
+    const monitor = createNetworkMonitor({ name: 'demo', log() {}, persist() {} });
+    const command = monitor.observe('implement', engine, 'start', engine);
+    const line = typeof event === 'string' ? event : JSON.stringify(event);
+    command.write(`${line}\n`, 'stdout');
+    await command.end();
+    assert.equal(Boolean(monitor.current('start')), diagnostic, `${engine}: ${line}`);
+  }
+});
+
 test('Claude usage limits count only in diagnostic events or plain text', async () => {
   const limit = 'Claude AI usage limit reached';
   for (const [event, diagnostic] of [

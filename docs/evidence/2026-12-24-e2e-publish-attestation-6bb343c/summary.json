@@ -1,0 +1,28 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "publish-attestation",
+  "startedAt": "2026-12-24T13:51:44.837Z",
+  "finishedAt": "2026-12-24T13:51:48.398Z",
+  "commit": "6bb343c653c2df2ed097d643d36571460a8ab424",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "Approved run stops before publish",
+      "outcome": "passed"
+    },
+    {
+      "name": "Publish rejects changed HEAD",
+      "outcome": "passed",
+      "detail": "current HEAD ed04ae92f8cdd46b0cb7902506599bcaf339cfde does not match the approved review SHA 43423f22da48a5b8f4576113a05216993f803229"
+    },
+    {
+      "name": "No branch pushed",
+      "outcome": "passed"
+    },
+    {
+      "name": "No PR created",
+      "outcome": "passed"
+    }
+  ]
+}

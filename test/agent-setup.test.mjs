@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, relative } from 'node:path';
+import { delimiter, dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { nodeHint } from '../src/agent-setup.mjs';
+import { nodeHint, runAgentSetup } from '../src/agent-setup.mjs';
+
+const requireModule = createRequire(import.meta.url);
 
 const exec = promisify(execFile);
 const bins = {
@@ -213,4 +216,180 @@ test('a failed install names the installer Node.js floor only below it', () => {
   assert.match(nodeHint('20.30.0'), /22\.20/);
   assert.equal(nodeHint('22.20.0'), '');
   assert.equal(nodeHint('24.0.0'), '');
+});
+
+test('Windows npx resolution uses .exe directly, runs the npm CLI entry through node, and rejects broken shims', async (t) => {
+  const originalPlatform = process.platform;
+  const originalCwd = process.cwd();
+  const originalPath = process.env.PATH;
+  const originalPathext = process.env.PATHEXT;
+  const originalLog = process.env.ALOOP_TEST_LOG;
+  const originalInstaller = process.env.ALOOP_TEST_INSTALLER;
+  t.after(() => {
+    Object.defineProperty(process, 'platform', { value: originalPlatform });
+    process.chdir(originalCwd);
+    for (const [key, value] of [
+      ['PATH', originalPath],
+      ['PATHEXT', originalPathext],
+      ['ALOOP_TEST_LOG', originalLog],
+      ['ALOOP_TEST_INSTALLER', originalInstaller],
+    ]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  delete process.env.ALOOP_TEST_INSTALLER;
+
+  const missing = 'npx is unavailable. Install Node.js 22.20 or newer with npm, then make sure npx is on PATH.';
+  const source = fileURLToPath(new URL('../skills/aloop-usage/', import.meta.url));
+  const expectedInstructions = [
+    '<!-- aloop:agents:start -->',
+    '## aloop',
+    '',
+    'Use `aloop doctor` to check prerequisites and `aloop run --task-file <plan.md> --dry-run` to preview a task.',
+    'Inspect or resume an existing run with `aloop status <name>` or `aloop run --resume --name <name>`.',
+    'See the `aloop-usage` skill for workflows and examples.',
+    '<!-- aloop:agents:end -->',
+    '',
+  ].join('\n');
+  const expectedArgs = [
+    '--yes',
+    'skills@1.11.0',
+    'add',
+    source,
+    '--skill',
+    'aloop-usage',
+    '--project',
+    '--copy',
+    '--no-lockfile',
+    '--no-gitignore',
+    '--agent',
+    'codex',
+    '--yes',
+    '--json',
+  ];
+  const collector = () => {
+    const lines = { logs: [], errors: [] };
+    return { lines, log: (line) => lines.logs.push(line), error: (line) => lines.errors.push(line) };
+  };
+
+  async function workspace({ shim = 'bin\\npx.CMD', entry = 'none' } = {}) {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'aloop win ')));
+    const project = join(root, 'project');
+    await mkdir(project);
+    let shimPath;
+    if (shim) {
+      shimPath = join(root, shim);
+      await mkdir(dirname(shimPath), { recursive: true });
+      if (shim.endsWith('.EXE')) {
+        await writeFile(shimPath, `#!${process.execPath}\n${fakeNpx}`, { mode: 0o755 });
+      } else {
+        await writeFile(shimPath, '@exit /b 99\r\n');
+      }
+    }
+    const entryRoot = shim ? dirname(shimPath) : root;
+    const entryPath = join(entryRoot, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    if (entry === 'file') {
+      await mkdir(dirname(entryPath), { recursive: true });
+      await writeFile(entryPath, fakeNpx);
+    } else if (entry === 'dir') {
+      await mkdir(entryPath, { recursive: true });
+    } else if (entry === 'parent-file') {
+      await writeFile(join(entryRoot, 'node_modules'), 'not a directory\n');
+    }
+    process.chdir(root);
+    process.env.PATH = 'bin';
+    process.env.PATHEXT = shim?.endsWith('.EXE') ? '.EXE' : '.EXE;.CMD';
+    process.env.ALOOP_TEST_LOG = join(root, 'npx.log');
+    return { root, project, log: process.env.ALOOP_TEST_LOG, shimPath, entryPath };
+  }
+
+  const setup = (ws, output) =>
+    runAgentSetup('aloop', ['install', '--agent', 'codex', '--yes'], { cwd: ws.project, output });
+
+  // A Windows .exe shim returned by PATH is executed directly by npxInvocation.
+  const exact = await workspace({ shim: 'bin\\npx.EXE' });
+  if (originalPlatform === 'win32') {
+    // Windows cannot execute a shebang shim named .EXE, so intercept that spawn and emulate fakeNpx in-process.
+    const cp = requireModule('node:child_process');
+    const { EventEmitter } = requireModule('node:events');
+    const fsPromises = requireModule('node:fs');
+    const originalSpawn = cp.spawn;
+    cp.spawn = (command, args, options) => {
+      if (!/npx\.exe$/i.test(command)) return originalSpawn(command, args, options);
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stdout.setEncoding = () => child.stdout;
+      process.nextTick(() => {
+        const cwd = options.cwd;
+        const source = args[3];
+        const skill = args[5];
+        const agent = args[args.indexOf('--agent') + 1];
+        fsPromises.appendFileSync(process.env.ALOOP_TEST_LOG, JSON.stringify({ args, cwd }) + '\n');
+        const destination = join(cwd, 'installed skills', agent, skill);
+        fsPromises.mkdirSync(destination, { recursive: true });
+        fsPromises.copyFileSync(join(source, 'SKILL.md'), join(destination, 'SKILL.md'));
+        child.stdout.emit('data', JSON.stringify([{ name: skill, status: 'installed', mode: 'copy', scope: 'project', agents: [agent] }]));
+        child.emit('close', 0, null);
+      });
+      return child;
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+      cp.spawn = originalSpawn;
+      syncBuiltinESMExports();
+    });
+  }
+  const exactOut = collector();
+  assert.equal(await setup(exact, exactOut), 0, JSON.stringify(exactOut.lines));
+  assert.deepEqual(exactOut.lines, { logs: [`Installed aloop-usage and updated ${join(exact.project, 'AGENTS.md')}.`], errors: [] });
+  assert.equal(await readFile(join(exact.project, 'AGENTS.md'), 'utf8'), expectedInstructions);
+  assert.deepEqual(JSON.parse((await readFile(exact.log, 'utf8')).trim()), { args: expectedArgs, cwd: exact.project });
+
+  // A .cmd shim invokes node with the npm npx-cli.js entry point and the same arguments.
+  const shim = await workspace({ shim: 'bin\\npx.CMD', entry: 'file' });
+  const shimOut = collector();
+  assert.equal(await setup(shim, shimOut), 0);
+  assert.deepEqual(shimOut.lines, { logs: [`Installed aloop-usage and updated ${join(shim.project, 'AGENTS.md')}.`], errors: [] });
+  assert.equal(await readFile(join(shim.project, 'AGENTS.md'), 'utf8'), expectedInstructions);
+  assert.equal(
+    await readFile(join(shim.project, 'installed skills', 'codex', 'aloop-usage', 'SKILL.md'), 'utf8'),
+    await readFile(join(source, 'SKILL.md'), 'utf8'),
+  );
+  assert.deepEqual(JSON.parse((await readFile(shim.log, 'utf8')).trim()), { args: expectedArgs, cwd: shim.project });
+
+  // A missing entry point, a non-file entry point, and an absent shim all report missing npx.
+  for (const options of [
+    { shim: 'bin\\npx.CMD', entry: 'none' },
+    { shim: 'bin\\npx.CMD', entry: 'dir' },
+    { shim: null, entry: 'none' },
+  ]) {
+    const broken = await workspace(options);
+    const brokenOut = collector();
+    assert.equal(await setup(broken, brokenOut), 1);
+    assert.deepEqual(brokenOut.lines, {
+      logs: [],
+      errors: [`Setup failed before updating AGENTS.md: ${missing}`],
+    });
+    await assert.rejects(stat(join(broken.project, 'AGENTS.md')), { code: 'ENOENT' });
+  }
+
+  // A filesystem error other than ENOENT while stat-ing the entry point is rethrown unchanged.
+  const notDirectory = await workspace({ shim: 'bin\\npx.CMD', entry: 'parent-file' });
+  const notDirectoryOut = collector();
+  assert.equal(await setup(notDirectory, notDirectoryOut), 1);
+  if (originalPlatform === 'win32') {
+    // Windows reports ENOENT for lstat under a non-directory parent, which maps to missing npx.
+    assert.deepEqual(notDirectoryOut.lines, {
+      logs: [],
+      errors: [`Setup failed before updating AGENTS.md: ${missing}`],
+    });
+  } else {
+    assert.deepEqual(notDirectoryOut.lines, {
+      logs: [],
+      errors: [`Setup failed before updating AGENTS.md: ENOTDIR: not a directory, lstat '${notDirectory.entryPath}'`],
+    });
+  }
+  await assert.rejects(stat(join(notDirectory.project, 'AGENTS.md')), { code: 'ENOENT' });
 });

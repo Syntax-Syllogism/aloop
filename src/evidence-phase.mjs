@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PERMISSIONS } from './adapters.mjs';
-import { CheckoutBranchError } from './agent-invocation.mjs';
+import { CheckoutBranchError, runAgent } from './agent-invocation.mjs';
 import { commandInvocation } from './command.mjs';
 import {
   cleanupEvidenceDirectory,
@@ -13,10 +13,11 @@ import {
 } from './evidence.mjs';
 import { runPhaseCommand } from './hermetic.mjs';
 import { createLogWriter } from './log-writer.mjs';
+import { manifestEntry, recordManifest, tee } from './phase-helpers.mjs';
 import { latestApprovedReview, recordedEvidenceCommit } from './policy.mjs';
 import { log } from './reporter.mjs';
 
-export async function selectEvidence(phase, ctx, variables, planPath, reusePlan, { recordManifest, runAgent }) {
+export async function selectEvidence(phase, ctx, variables, planPath, reusePlan) {
   const { scenarios } = ctx.config.evidence;
   const readPlan = async () =>
     normalizeEvidencePlan(JSON.parse(await readFile(planPath, 'utf8')), scenarios, (message) => log(`  ${message}`));
@@ -63,13 +64,7 @@ export async function selectEvidence(phase, ctx, variables, planPath, reusePlan,
   return null;
 }
 
-export async function runEvidence(
-  phase,
-  ctx,
-  variables,
-  { disabled, rerun },
-  { manifestEntry, recordManifest, runAgent, tee },
-) {
+export async function runEvidence(phase, ctx, variables, { disabled, rerun }) {
   const config = ctx.config.evidence;
   const { git, state } = ctx;
   const startedAt = new Date().toISOString();
@@ -194,10 +189,7 @@ export async function runEvidence(
   if (!approved || head !== inputSha) return finish({ reason: 'head-not-approved', skipped: true });
   const planPath = join(state.dir, 'evidence-plan.json');
   try {
-    evidence.plan = await selectEvidence(phase, ctx, variables, planPath, interrupted && !rerun, {
-      recordManifest,
-      runAgent,
-    });
+    evidence.plan = await selectEvidence(phase, ctx, variables, planPath, interrupted && !rerun);
     if (evidence.plan) await writeFile(planPath, `${JSON.stringify(evidence.plan, null, 2)}\n`);
   } catch (error) {
     if (error.repositoryChanged || error instanceof CheckoutBranchError) return finish({ stalled: error.message });
