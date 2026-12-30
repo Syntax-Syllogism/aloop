@@ -559,3 +559,304 @@ test('phase engine entries inherit partial settings and isolate different engine
   assert.deepEqual(agentForPhase(config, 'review'), { name: 'claude', model: 'default-model', effort: 'high' });
   assert.deepEqual(agentForPhase(config, 'address'), { name: 'codex' });
 });
+
+test('loadConfig --phases selects custom phases as a reordered subset and keeps their settings', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  phases: [
+    { name: 'research', kind: 'agent', prompt: 'custom-research', permissions: ['write-worktree'], outputs: ['commit'] },
+    { name: 'outline', kind: 'agent', permissions: ['write-worktree'] },
+    { name: 'draft', kind: 'agent', optional: true, outputs: ['commit'] },
+  ],
+};
+`,
+  });
+  const config = await loadConfig(root, { phases: ['draft', 'research'] });
+  assert.deepEqual(
+    config.resolvedPhases.map((phase) => phase.name),
+    ['draft', 'research'],
+  );
+  assert.equal(config.resolvedPhases[0].optional, true);
+  assert.deepEqual(config.resolvedPhases[0].outputs, ['commit']);
+  assert.equal(config.resolvedPhases[1].kind, 'agent');
+  if (config.resolvedPhases[1].kind === 'agent') {
+    assert.equal(config.resolvedPhases[1].prompt, 'custom-research');
+  }
+  assert.deepEqual(config.resolvedPhases[1].permissions, ['write-worktree']);
+  assert.deepEqual(config.resolvedPhases[1].outputs, ['commit']);
+});
+
+test('loadConfig --phases keeps configured fields on built-in phase names', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  gate: [],
+  phases: [
+    { name: 'implement', prompt: 'custom-impl' },
+    { name: 'gate', commands: ['echo per-phase'] },
+  ],
+};
+`,
+  });
+  const config = await loadConfig(root, { phases: ['gate', 'implement'] });
+  assert.deepEqual(
+    config.resolvedPhases.map((phase) => phase.name),
+    ['gate', 'implement'],
+  );
+  assert.equal(config.resolvedPhases[0].kind, 'gate');
+  if (config.resolvedPhases[0].kind === 'gate') {
+    assert.deepEqual(config.resolvedPhases[0].commands, ['echo per-phase']);
+  }
+  assert.equal(config.resolvedPhases[1].kind, 'agent');
+  if (config.resolvedPhases[1].kind === 'agent') {
+    assert.equal(config.resolvedPhases[1].prompt, 'custom-impl');
+  }
+});
+
+test('loadConfig --phases pulls custom repair phases and keeps or drops gate rechecks', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  engines: {
+    default: 'claude',
+    critique: 'claude',
+    revise: 'codex',
+  },
+  phases: [
+    { name: 'research', kind: 'agent', outputs: ['commit'] },
+    { name: 'fact-check', kind: 'gate', commands: ['echo fact-check'] },
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['revise', { name: 'fact-check', recheck: true }],
+      maxRounds: 2,
+    },
+    { name: 'revise', kind: 'agent', role: 'repair', prompt: 'custom-revise', permissions: ['write-worktree'] },
+  ],
+};
+`,
+  });
+
+  const withoutGate = await loadConfig(root, { phases: ['critique'] });
+  assert.deepEqual(
+    withoutGate.resolvedPhases.map((phase) => phase.name),
+    ['critique'],
+  );
+  assert.deepEqual(
+    withoutGate.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['revise'],
+  );
+  const [revise] = withoutGate.resolvedPhases[0].repair;
+  assert.equal(revise.kind, 'agent');
+  if (revise.kind === 'agent') {
+    assert.equal(revise.prompt, 'custom-revise');
+  }
+  assert.equal(engineForPhase(withoutGate, 'revise'), 'codex');
+
+  const withGate = await loadConfig(root, { phases: ['fact-check', 'critique'] });
+  assert.deepEqual(
+    withGate.resolvedPhases.map((phase) => phase.name),
+    ['fact-check', 'critique'],
+  );
+  assert.deepEqual(
+    withGate.resolvedPhases[1].repair.map((phase) => ({ name: phase.name, recheck: phase.recheck ?? false })),
+    [
+      { name: 'revise', recheck: false },
+      { name: 'fact-check', recheck: true },
+    ],
+  );
+  const [, recheck] = withGate.resolvedPhases[1].repair;
+  assert.equal(recheck.kind, 'gate');
+  if (recheck.kind === 'gate') {
+    assert.deepEqual(recheck.commands, ['echo fact-check']);
+  }
+
+  const withRepairReordered = await loadConfig(root, { phases: ['revise', 'critique'] });
+  assert.deepEqual(
+    withRepairReordered.resolvedPhases.map((phase) => phase.name),
+    ['critique'],
+  );
+  assert.deepEqual(
+    withRepairReordered.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['revise'],
+  );
+});
+
+test('loadConfig --phases drops a recheck of a configured built-in gate when omitted', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  gate: ['echo top-level'],
+  phases: [
+    'gate',
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['revise', { name: 'gate', recheck: true }],
+    },
+    { name: 'revise', kind: 'agent', role: 'repair', permissions: ['write-worktree'] },
+  ],
+};
+`,
+  });
+  const withoutGate = await loadConfig(root, { phases: ['critique'] });
+  assert.deepEqual(
+    withoutGate.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['revise'],
+  );
+
+  const withGate = await loadConfig(root, { phases: ['gate', 'critique'] });
+  assert.deepEqual(
+    withGate.resolvedPhases[1].repair.map((phase) => ({ name: phase.name, recheck: phase.recheck ?? false })),
+    [
+      { name: 'revise', recheck: false },
+      { name: 'gate', recheck: true },
+    ],
+  );
+});
+
+test('loadConfig --phases pulls omitted non-recheck gate repairs from config', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  gate: ['echo top-level'],
+  phases: [
+    { name: 'polish', kind: 'gate', commands: ['echo polish'] },
+    { name: 'gate', commands: ['echo per-phase'] },
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['polish', 'gate'],
+    },
+  ],
+};
+`,
+  });
+  const config = await loadConfig(root, { phases: ['critique'] });
+  assert.deepEqual(
+    config.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['polish', 'gate'],
+  );
+  const [polish, gate] = config.resolvedPhases[0].repair;
+  assert.equal(polish.kind, 'gate');
+  if (polish.kind === 'gate') {
+    assert.deepEqual(polish.commands, ['echo polish']);
+  }
+  assert.equal(gate.kind, 'gate');
+  if (gate.kind === 'gate') {
+    assert.deepEqual(gate.commands, ['echo per-phase']);
+  }
+});
+
+test('loadConfig --phases drops a recheck of a built-in gate referenced only in repair when omitted', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  gate: ['echo top-level'],
+  phases: [
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['revise', { name: 'gate', recheck: true }],
+    },
+    { name: 'revise', kind: 'agent', role: 'repair', permissions: ['write-worktree'] },
+  ],
+};
+`,
+  });
+  const withoutGate = await loadConfig(root, { phases: ['critique'] });
+  assert.deepEqual(
+    withoutGate.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['revise'],
+  );
+
+  const withGate = await loadConfig(root, { phases: ['gate', 'critique'] });
+  assert.deepEqual(
+    withGate.resolvedPhases[1].repair.map((phase) => ({ name: phase.name, recheck: phase.recheck ?? false })),
+    [
+      { name: 'revise', recheck: false },
+      { name: 'gate', recheck: true },
+    ],
+  );
+});
+
+test('loadConfig --phases drops an omitted inline custom gate recheck', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  phases: [
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['revise', { name: 'inline-check', kind: 'gate', commands: ['echo inline-check'], recheck: true }],
+    },
+    { name: 'revise', kind: 'agent', role: 'repair', permissions: ['write-worktree'] },
+  ],
+};
+`,
+  });
+  const full = await loadConfig(root);
+  assert.deepEqual(
+    full.resolvedPhases[0].repair.map((phase) => ({ name: phase.name, recheck: phase.recheck ?? false })),
+    [
+      { name: 'revise', recheck: false },
+      { name: 'inline-check', recheck: true },
+    ],
+  );
+  const [, inlineCheck] = full.resolvedPhases[0].repair;
+  assert.equal(inlineCheck.kind, 'gate');
+  if (inlineCheck.kind === 'gate') {
+    assert.deepEqual(inlineCheck.commands, ['echo inline-check']);
+  }
+
+  const withoutGate = await loadConfig(root, { phases: ['critique'] });
+  assert.deepEqual(
+    withoutGate.resolvedPhases[0].repair.map((phase) => phase.name),
+    ['revise'],
+  );
+});
+
+test('loadConfig --phases rejects an unknown name and lists configured and built-in names', async () => {
+  const { root } = await repoFixture({
+    config: `export default {
+  phases: [
+    { name: 'research', kind: 'agent' },
+    { name: 'draft', kind: 'agent' },
+  ],
+};
+`,
+  });
+  await assert.rejects(loadConfig(root, { phases: ['research', 'deploy'] }), (err) => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /Unknown phase "deploy"/);
+    assert.match(err.message, /Valid phases:/);
+    for (const name of ['research', 'draft', 'implement', 'gate', 'review', 'address', 'publish']) {
+      assert.match(err.message, new RegExp(`\\b${name}\\b`));
+    }
+    return true;
+  });
+});
+
+test('loadConfig --phases with built-in names only and no configured objects behaves as before', async () => {
+  const { root } = await repoFixture({
+    config: `export default { gate: ['echo ok'] };\n`,
+  });
+  const reviewOnly = await loadConfig(root, { phases: ['review'] });
+  assert.deepEqual(
+    reviewOnly.resolvedPhases.map((phase) => phase.name),
+    ['review'],
+  );
+  assert.deepEqual(reviewOnly.resolvedPhases[0].repair, []);
+
+  const gateAndReview = await loadConfig(root, { phases: ['gate', 'review'] });
+  assert.deepEqual(
+    gateAndReview.resolvedPhases.map((phase) => phase.name),
+    ['gate', 'review'],
+  );
+  assert.deepEqual(gateAndReview.resolvedPhases[1].repair, []);
+
+  const fullLoop = await loadConfig(root, { phases: ['gate', 'review', 'address'] });
+  assert.deepEqual(
+    fullLoop.resolvedPhases[1].repair.map((phase) => phase.name),
+    ['address', 'gate'],
+  );
+});

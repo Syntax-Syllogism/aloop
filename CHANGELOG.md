@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-30
+
+### Fixed
+
+- `--phases` now selects any configured or built-in phase by name and keeps each phase's settings. Before, custom phase names failed with `Unknown phase`, and built-in names lost their configured settings. A custom repair phase left out of the list is taken from the config, and a gate re-run is dropped when its gate is left out
+
 ## [0.17.1] - 2026-12-30
 
 ### Added

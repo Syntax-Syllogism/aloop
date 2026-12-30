@@ -392,21 +392,48 @@ function toPhase(entry, index) {
  * A custom verdict phase must declare its own `repair` list; merely placing a
  * repair phase after it no longer changes control flow.
  */
-/** @returns {PhaseDescriptor[]} */
-export function normalizePhases(entries, { maxRounds }) {
+/**
+ * @param {any[]} entries
+ * @param {{ maxRounds: number, availablePhases?: any[] }} options
+ * @returns {PhaseDescriptor[]}
+ */
+export function normalizePhases(entries, { maxRounds, availablePhases }) {
   const list = entries.map(toPhase);
   const phaseIndexes = new Map();
   list.forEach((phase, index) => {
     if (!phaseIndexes.has(phase.name)) phaseIndexes.set(phase.name, index);
   });
+  const availableByName = new Map();
+  for (const entry of availablePhases ?? []) {
+    const name = typeof entry === 'string' ? entry : entry?.name;
+    if (typeof name === 'string' && name && !availableByName.has(name)) {
+      availableByName.set(name, entry);
+    }
+  }
   const consumedRepairs = new Set();
 
   function resolveRepair(reference, parentName, index, { allowMissing = false } = {}) {
     const referenceName = typeof reference === 'string' ? reference : reference?.name;
     const sourceIndex = referenceName ? phaseIndexes.get(referenceName) : undefined;
     if (sourceIndex === undefined && allowMissing) return null;
-    const source =
-      sourceIndex === undefined ? (referenceName ? builtinPhases[referenceName] : null) : list[sourceIndex];
+    const available = sourceIndex === undefined && referenceName ? availableByName.get(referenceName) : undefined;
+    const builtin =
+      referenceName && Object.hasOwn(builtinPhases, referenceName) ? builtinPhases[referenceName] : undefined;
+    if (
+      sourceIndex === undefined &&
+      reference?.recheck === true &&
+      (available !== undefined ||
+        (availablePhases !== undefined && (builtin?.kind === 'gate' || reference?.kind === 'gate')))
+    ) {
+      return null;
+    }
+    const availableEntry = available && typeof available === 'object' ? available : undefined;
+    const availableKind = availableEntry ? (availableEntry.kind ?? builtin?.kind) : undefined;
+    const availableRepair =
+      availableEntry && !reference?.recheck && (availableKind === 'agent' || availableKind === 'gate')
+        ? availableEntry
+        : undefined;
+    const source = sourceIndex === undefined ? (availableRepair ?? builtin ?? null) : list[sourceIndex];
     if (sourceIndex === undefined && !source && typeof reference === 'string') {
       throw new Error(`Phase "${parentName}" references unknown repair phase "${referenceName}".`);
     }
@@ -766,9 +793,29 @@ export async function loadRunsDir(cwd, configPath) {
   return runsDir;
 }
 
+function resolvePhaseOverrides(overridePhases, configuredPhases) {
+  if (!Array.isArray(overridePhases)) return overridePhases;
+  const byName = new Map();
+  for (const entry of configuredPhases) {
+    const name = typeof entry === 'string' ? entry : entry?.name;
+    if (typeof name === 'string' && name && !byName.has(name)) {
+      byName.set(name, entry);
+    }
+  }
+  const validNames = [...new Set([...byName.keys(), ...Object.keys(builtinPhases)])].sort();
+  return overridePhases.map((entry) => {
+    if (typeof entry !== 'string') return entry;
+    if (byName.has(entry)) return byName.get(entry);
+    if (Object.hasOwn(builtinPhases, entry)) return entry;
+    throw new Error(`Unknown phase "${entry}". Valid phases: ${validNames.join(', ')}.`);
+  });
+}
+
 /** @returns {Promise<Config>} */
 export async function loadConfig(cwd, overrides = {}, configPath) {
   const configured = await importConfigFile(cwd, configPath);
+  const configuredPhases = Array.isArray(configured.phases) ? configured.phases : defaults.phases;
+  const hasPhaseOverride = overrides.phases !== undefined;
   if (
     configured.judge == null &&
     overrides.judge &&
@@ -781,6 +828,9 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
     ...defaults,
     ...configured,
     ...overrides,
+    phases: hasPhaseOverride
+      ? resolvePhaseOverrides(overrides.phases, configuredPhases)
+      : (configured.phases ?? defaults.phases),
     // CLI judge options are partial overrides of the configured judge.  In
     // particular, --on-repeat must retain a named judge's transport.
     judge:
@@ -845,7 +895,10 @@ export async function loadConfig(cwd, overrides = {}, configPath) {
   ) {
     throw new Error('`heartbeatMinutes` must be a nonnegative number of minutes.');
   }
-  merged.resolvedPhases = normalizePhases(merged.phases, { maxRounds: merged.maxRounds });
+  merged.resolvedPhases = normalizePhases(merged.phases, {
+    maxRounds: merged.maxRounds,
+    availablePhases: hasPhaseOverride ? configuredPhases : undefined,
+  });
   merged.reviewRouting = normalizeReviewRouting(merged.reviewRouting);
   if (
     !Array.isArray(merged.reviewRoles) ||

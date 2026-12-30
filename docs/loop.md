@@ -653,7 +653,7 @@ aloop run --task-file plan.md
 - **Engines.** Set `engines.<name>` to give a phase its own engine or model.
 - **Git.** aloop needs a Git repository and works on a branch, even when the steps don't produce code.
 - **Publishing.** To open a pull request, add `'pr-description'` and `'publish'` at the end of the list. Publishing requires a passing gate and then an approval of the same commit, so keep `outputs: ['commit']` on phases that commit. It lets [phase order checks](#phase-order-checks) reject a commit after approval before any work starts.
-- **`--phases`.** The option accepts built-in phase names only. Naming a custom phase fails with `Unknown phase`. Use `--from <name>` to start partway through your configured pipeline.
+- **`--phases`.** Select any configured or built-in phase name in any order, keeping each phase's configured fields. A verdict phase's custom repair phase is pulled from the config when omitted; a gate recheck is dropped when its gate is left out. Use `--from <name>` to start partway through your configured pipeline.
 - **Built-in names.** A phase that reuses a built-in name, such as `docs` or `review`, inherits that phase's settings. Fields you set override them.
 
 ## The verdict contract

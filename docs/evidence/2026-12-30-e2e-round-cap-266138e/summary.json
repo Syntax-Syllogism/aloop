@@ -1,0 +1,35 @@
+{
+  "scenario": "e2e-core",
+  "fixtureScenario": "round-cap",
+  "startedAt": "2026-12-30T09:39:30.127Z",
+  "finishedAt": "2026-12-30T09:39:33.960Z",
+  "commit": "266138ef2b0c2d2564118aef55ab3d1ca9056c73",
+  "dirty": false,
+  "outcome": "passed",
+  "checks": [
+    {
+      "name": "CLI reports a round-cap stall",
+      "outcome": "passed"
+    },
+    {
+      "name": "Status reports stalled",
+      "outcome": "passed"
+    },
+    {
+      "name": "Two rounds preserve the unresolved verdict",
+      "outcome": "passed"
+    },
+    {
+      "name": "Resume completes PR description without rerunning review",
+      "outcome": "passed"
+    },
+    {
+      "name": "Publish still requires approval",
+      "outcome": "passed"
+    },
+    {
+      "name": "No PR created",
+      "outcome": "passed"
+    }
+  ]
+}
