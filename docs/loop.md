@@ -567,17 +567,94 @@ The runner verifies `clean-tree`, `head-advanced`, and `head-advanced-or-rebutta
 
 ### Custom phases
 
-Add a custom phase by using an object instead of a name. Custom phases are required by default. Set `optional: true` to let an ordinary agent phase be skipped at its interactive prompt. Only the literal boolean `true` works. Gates and verdict phases stay required even with `optional: true`:
+Phase names are yours to choose, and a pipeline doesn't need to include `implement`, `docs`, or `gate`. Define a phase as an object instead of a name, with one of the four [kinds](#phase-descriptors-and-transitions): `agent`, `gate`, `evidence`, or `publish`.
+
+Custom phases are required by default. Set `optional: true` to let an ordinary agent phase be skipped at its interactive prompt. Only the literal boolean `true` works. Gates and verdict phases stay required even with `optional: true`.
+
+#### A pipeline with your own phases
+
+This pipeline has seven steps of its own: three that commit work, a scripted check, a review loop with its repair step, and an optional summary.
 
 ```js
-phases: [
-  'implement',
-  'gate',
-  { name: 'announce', kind: 'agent', prompt: 'announce', optional: true },
-  'review',
-  'address',
-],
+// loop.config.mjs
+const commits = (name) => ({
+  name,
+  kind: 'agent',
+  permissions: ['write-worktree'],
+  postconditions: ['clean-tree', 'head-advanced'],
+  outputs: ['commit'],
+});
+
+export default {
+  baseBranch: 'main',
+  phases: [
+    commits('research'),
+    commits('outline'),
+    commits('draft'),
+    { name: 'fact-check', kind: 'gate', commands: ['./scripts/fact-check.sh'] },
+    {
+      name: 'critique',
+      kind: 'agent',
+      verdict: true,
+      repair: ['revise', { name: 'fact-check', recheck: true }],
+      maxRounds: 3,
+    },
+    { ...commits('revise'), role: 'repair', postconditions: ['clean-tree', 'head-advanced-or-rebuttal'] },
+    { name: 'summarize', kind: 'agent', optional: true },
+  ],
+};
 ```
+
+Each agent phase reads `.loop/prompts/<name>.md`, unless its `prompt` field names another file. A prompt is plain Markdown with the [template variables](#prompts). For example, `.loop/prompts/research.md`:
+
+```markdown
+Research the topic below. Write your notes to `notes/research.md` and commit them.
+
+{{TASK_CONTEXT}}
+```
+
+The verdict and repair prompts carry the [verdict contract](#the-verdict-contract). `.loop/prompts/critique.md`:
+
+```markdown
+Review the changes in `git diff {{BASE_BRANCH}}...HEAD` against the task below. Don't change any files in the repository.
+
+{{TASK_CONTEXT}}
+
+Write your verdict as JSON to `{{VERDICT_FILE}}`, in this form:
+
+{ "verdict": "CHANGES_REQUESTED", "summary": "...", "blocking": [{ "issue": "..." }] }
+
+Use `APPROVED` with an empty `blocking` list when nothing needs to change.
+```
+
+And `.loop/prompts/revise.md`:
+
+```markdown
+Fix these findings and commit the result:
+
+{{FINDINGS}}
+
+If you dispute every finding, don't commit. Write your reasons to `{{RUN_DIR}}/response-round-{{ROUND}}.md`.
+```
+
+Add `outline.md`, `draft.md`, and `summarize.md` in the same way, then run it like any other pipeline:
+
+```sh
+aloop run --task-file plan.md
+```
+
+`critique` runs up to three times. After a `CHANGES_REQUESTED` verdict, `revise` runs, `fact-check` runs again, and `critique` reviews the result.
+
+#### What to know
+
+- **Permissions.** A phase without `write-worktree` is `read-only` and works in a disposable snapshot. It can write its output to `{{RUN_DIR}}`, but not to your branch.
+- **Passing work between phases.** Use files: committed to the repository, or written to `{{RUN_DIR}}`. You can't define your own template variables.
+- **Control flow.** Phases run in list order. The only loops are a verdict phase with `repair`, and a gate with `repair`. There's no branching or parallel execution.
+- **Engines.** Set `engines.<name>` to give a phase its own engine or model.
+- **Git.** aloop needs a Git repository and works on a branch, even when the steps don't produce code.
+- **Publishing.** To open a pull request, add `'pr-description'` and `'publish'` at the end of the list. Publishing requires a passing gate and then an approval of the same commit, so keep `outputs: ['commit']` on phases that commit. It lets [phase order checks](#phase-order-checks) reject a commit after approval before any work starts.
+- **`--phases`.** The option accepts built-in phase names only. Naming a custom phase fails with `Unknown phase`. Use `--from <name>` to start partway through your configured pipeline.
+- **Built-in names.** A phase that reuses a built-in name, such as `docs` or `review`, inherits that phase's settings. Fields you set override them.
 
 ## The verdict contract
 
