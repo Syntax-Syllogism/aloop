@@ -162,13 +162,14 @@ Windows is fully supported in two modes: Git Bash, where setup and gate strings 
 
 ## Run metrics
 
-Completed and stalled runs keep per-phase duration in `manifest.json`, plus token and cost usage when an adapter reports it. Unavailable values show as unknown, never estimated. Inspect them with the read-only commands:
+Completed and stalled runs keep per-phase duration in `manifest.json`, plus token and cost usage when an adapter reports it. Missing usage is never estimated. A total that's only partly reported is printed with its coverage. Inspect them with the read-only commands:
 
 ```sh
 aloop status <name>
 aloop inspect <name> --json
 aloop list --metrics
 aloop metrics --json
+aloop usage
 ```
 
 Metrics include per-phase and per-run totals, stall rates, rounds to approval, reviewer catch rate, and findings cleared during repair rounds. Aggregates are computed on demand from saved manifests, so there's no rollup file to repair. See [Cost and quality metrics](metrics.md) for the output shape and usage rules.

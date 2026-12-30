@@ -106,6 +106,9 @@ To use another service, set `publish.backend` to an object with all four require
   async update({ remote, branch, base, title, body, bodyFilePath, draft }) {},
   // Optional. Only `aloop clean --branches` calls it.
   async mergedRequests({ remote, branch, base }) {},
+  // Optional. Only `aloop reconcile` calls them, and it needs both.
+  async listRequests({ remote, branch, url }) {},
+  async requestCommits({ remote, url, number }) {},
 }
 ```
 
@@ -114,5 +117,7 @@ To use another service, set `publish.backend` to an object with all four require
 The `view` result includes `state` alongside `url`, `number`, `baseRefName`, `headRefOid`, and `isDraft`. The driver updates an existing request only when its state is `OPEN`. A closed or merged request on a reused branch leads to a new request, and the driver verifies that the resulting request is open. The bundled GitLab backend maps `opened` to `OPEN`.
 
 The optional `mergedRequests` operation returns the merged requests whose head is `branch` and whose target is `base`, as an array of `{ state, baseRefName, headRefOid }`. `state` must be `'MERGED'`, and `headRefOid` must be a full commit SHA. `aloop clean --branches` uses these to confirm squash merges. A backend without this operation keeps those branches and prints a warning. The publish phase doesn't need it.
+
+`listRequests` returns the requests for `url` when it's given, otherwise every request (in any state) whose head is `branch`. Each is `{ url, number, state, baseRefName, headRefOid, mergeCommitSha, mergedAt, closedAt }`, with `state` one of `'OPEN'`, `'MERGED'`, or `'CLOSED'`. `requestCommits` returns a request's commits as `{ sha, authoredAt, message }`. The GitLab backend doesn't implement these two yet, so [`aloop reconcile`](operations.md#reconciling-run-outcomes) stops with an error there. GitHub's commit list is capped at 250 commits per pull request.
 
 The publish result is kept in `manifest.json` on the `publish` phase: `approvedSha`, `remoteSha`, `prUrl`, and the verified `pullRequest` object. The URL also appears in the run report and in `aloop status` and `aloop inspect --json`.

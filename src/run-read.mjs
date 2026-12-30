@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadRunsDir } from './config.mjs';
@@ -6,6 +6,7 @@ import { latestEvidence } from './evidence.mjs';
 import { GitFacade } from './git.mjs';
 import { describeJudgeEntry, judgeOutcome } from './judge.mjs';
 import { hashConfig, hashText } from './manifest.mjs';
+import { usageLedger } from './ledger.mjs';
 import { computeAggregateMetrics, computeRunMetrics, readRunManifests } from './metrics.mjs';
 import { operationalContext, pathExists } from './operational-context.mjs';
 import { interpolate, withOperatorNote } from './prompts.mjs';
@@ -58,6 +59,7 @@ export async function getRunStatus(runsDir, name) {
     startedAt: info.startedAt,
     updatedAt: info.updatedAt,
     prUrl: info.prUrl,
+    ...(info.outcome ? { outcome: info.outcome } : {}),
     ...(info.network ? { network: info.network } : {}),
     ...(info.usageLimit ? { usageLimit: info.usageLimit } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
@@ -78,6 +80,7 @@ function getRunStatusFields(info) {
     updatedAt: info.updatedAt,
     taskFile: info.taskFile,
     prUrl: info.prUrl,
+    ...(info.outcome ? { outcome: info.outcome } : {}),
     ...(info.network ? { network: info.network } : {}),
     ...(info.usageLimit ? { usageLimit: info.usageLimit } : {}),
     ...(info.evidence ? { evidence: info.evidence } : {}),
@@ -93,6 +96,21 @@ export async function listRunStatuses(runsDir, { includeMetrics = false } = {}) 
       ...(includeMetrics ? { metrics: info.metrics } : {}),
     };
   });
+}
+
+/** Per-engine consumption across one or more repositories' saved runs. */
+export async function getUsageLedger(runsDirs, options = {}) {
+  const runs = [];
+  const seen = new Set();
+  for (const { repo, runsDir } of runsDirs) {
+    // Two arguments can name one repository; its calls count once.
+    const canonical = await realpath(runsDir).catch(() => resolve(runsDir));
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    const saved = await readRunManifests(runsDir);
+    runs.push(...saved.map((run) => (repo ? { ...run, repo } : run)));
+  }
+  return { runs: runs.length, engines: await usageLedger(runs, options) };
 }
 
 export async function getAggregateMetrics(runsDir) {
@@ -212,6 +230,8 @@ function summarizeRun(slug, runDir, state, manifest, lock) {
     judge: deriveJudge(phases),
     decisions: deriveDecisions(phases),
     prUrl: canonicalPrUrl(state, manifest),
+    // How the run ended, once `aloop reconcile --yes` has recorded it.
+    ...(state.outcome ? { outcome: state.outcome } : {}),
     stalled:
       status === 'stalled' && stalled
         ? {

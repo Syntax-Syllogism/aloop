@@ -70,6 +70,12 @@ export function detectNetworkSignal(line, engineName) {
 function resetTime(line) {
   const epoch = /\|(\d{10})\s*$/.exec(line);
   if (epoch) return formatClock(Number(epoch[1]) * 1000);
+  // A reset on another day names the date, whose comma would end the match below.
+  const dated =
+    /\b(?:try again at|resets?(?: at)?)\s+([A-Z][a-z]{2} \d{1,2}(?:st|nd|rd|th), \d{4} \d{1,2}:\d{2} [AP]M)/i.exec(
+      line,
+    );
+  if (dated) return dated[1];
   return /\b(?:try again at|resets?(?: at)?)\s+([^.,]+?)\s*(?:[.,]|$)/i.exec(line)?.[1] ?? null;
 }
 

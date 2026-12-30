@@ -5,6 +5,7 @@ import { GitFacade } from './git.mjs';
 import { gitlabBackend } from './backends/gitlab.mjs';
 
 const PR_FIELDS = 'url,baseRefName,headRefOid,isDraft,number,state';
+const OUTCOME_FIELDS = 'url,number,state,baseRefName,headRefOid,mergeCommit,mergedAt,closedAt';
 const MERGED_PULL_REQUESTS_QUERY = `
   query($owner: String!, $repo: String!, $branch: String!, $base: String!, $endCursor: String) {
     repository(owner: $owner, name: $repo) {
@@ -114,6 +115,47 @@ export function githubBackend(options = {}) {
         `base=${base}`,
       ]);
       return JSON.parse(stdout).flatMap((page) => page.data.repository.pullRequests.nodes);
+    },
+    // Read-only operations for `aloop reconcile`.
+    async listRequests({ remote, branch = undefined, url = undefined }) {
+      const found = url
+        ? [JSON.parse((await run(['pr', 'view', url, '--json', OUTCOME_FIELDS])).stdout)]
+        : JSON.parse(
+            (
+              await runPullRequest(remote, [
+                'pr',
+                'list',
+                '--head',
+                branch,
+                '--state',
+                'all',
+                '--limit',
+                '100',
+                '--json',
+                OUTCOME_FIELDS,
+              ])
+            ).stdout,
+          );
+      // Forks stay in: the commit check rejects a branch that only shares the name.
+      return found.map(({ mergeCommit, ...request }) => ({
+        ...request,
+        mergeCommitSha: mergeCommit?.oid ?? null,
+      }));
+    },
+    async requestCommits({ url, number }) {
+      const repository = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(url)?.[1];
+      if (!repository) throw new PublishError(`Not a GitHub pull request URL: ${url}`);
+      const { stdout } = await run([
+        'api',
+        '--hostname',
+        'github.com',
+        '--paginate',
+        '--slurp',
+        `repos/${repository}/pulls/${number}/commits?per_page=100`,
+      ]);
+      return JSON.parse(stdout)
+        .flat()
+        .map(({ sha, commit }) => ({ sha, authoredAt: commit.author?.date ?? null, message: commit.message ?? '' }));
     },
     async create({ remote, base, branch, title, bodyFilePath, draft }) {
       const args = ['pr', 'create', '--base', base, '--head', branch, '--title', title, '--body-file', bodyFilePath];

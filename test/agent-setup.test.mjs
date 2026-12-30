@@ -67,9 +67,9 @@ async function fixture(t) {
   }
   const instructions = join(cwd, 'AGENTS.md');
   const env = { ...process.env, PATH: `${shims}${delimiter}${process.env.PATH}`, ALOOP_TEST_LOG: log };
-  const run = (tool, args, mode = '', envPatch = {}) =>
+  const run = (tool, args, mode = '', envPatch = {}, runCwd = cwd) =>
     exec(process.execPath, [bins[tool], 'agents', 'install', ...args], {
-      cwd,
+      cwd: runCwd,
       env: { ...env, ALOOP_TEST_INSTALLER: mode, ...envPatch },
     });
   const calls = async () =>
@@ -77,7 +77,7 @@ async function fixture(t) {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-  return { cwd, instructions, log, run, calls };
+  return { cwd, root, instructions, log, run, calls };
 }
 
 const selected = ['--agent', 'codex', '--yes'];
@@ -143,33 +143,49 @@ test('setup appends to unmanaged instructions and preserves interactive installe
 });
 
 test('help and invalid setup requests do not start npx or mutate the project', async (t) => {
-  const { cwd, instructions, log, run } = await fixture(t);
-  const { stdout: evalUsage } = await exec(process.execPath, [bins['aloop-eval'], 'agents'], { cwd });
-  assert.match(evalUsage, /^Usage: aloop-eval agents install/);
-  await assert.rejects(exec(process.execPath, [bins['aloop-eval'], 'agents', 'unknown'], { cwd }), {
-    code: 1,
-    stderr: /Unknown agents subcommand: unknown/,
-  });
-  for (const tool of Object.keys(bins)) {
-    const { stdout } = await run(tool, ['--help'], '', { PATH: '' });
-    assert.match(stdout, /agents install.*\n[\s\S]*--agent <id>[\s\S]*--yes/);
-  }
-  await assert.rejects(run('aloop', ['--agent', 'codex && echo invalid']), /valid skills agent ID/);
-  await assert.rejects(run('aloop', ['--agent', 'codex', '--agent', 'claude-code']), /valid skills agent ID/);
-  await assert.rejects(run('aloop-eval', ['--task-file', 'plan.md']), /Unknown option/);
+  const { cwd, root, instructions, log, run } = await fixture(t);
   const start = '<!-- aloop:agents:start -->';
   const end = '<!-- aloop:agents:end -->';
-  for (const bad of [
+  const badContents = [
     start,
     start.slice(0, -3),
     `${end}\n${start}\n`,
     `${start}\n${end}\n${start}\n${end}`,
     Buffer.from([255]),
-  ]) {
-    await writeFile(instructions, bad);
-    await assert.rejects(run('aloop', selected), /markers|valid UTF-8/);
-    assert.deepEqual(await readFile(instructions), Buffer.from(bad));
-  }
+  ];
+  const badDirs = badContents.map((_, index) => (index === 0 ? cwd : join(root, `target project ${index}`)));
+  await Promise.all(badDirs.slice(1).map((dir) => mkdir(dir)));
+
+  const evalUsageRun = exec(process.execPath, [bins['aloop-eval'], 'agents'], { cwd });
+  const evalUnknownRun = assert.rejects(exec(process.execPath, [bins['aloop-eval'], 'agents', 'unknown'], { cwd }), {
+    code: 1,
+    stderr: /Unknown agents subcommand: unknown/,
+  });
+  const helpRuns = Promise.all(
+    Object.keys(bins).map(async (tool) => {
+      const { stdout } = await run(tool, ['--help'], '', { PATH: '' });
+      assert.match(stdout, /agents install.*\n[\s\S]*--agent <id>[\s\S]*--yes/);
+    }),
+  );
+  const invalidRuns = Promise.all([
+    assert.rejects(run('aloop', ['--agent', 'codex && echo invalid']), /valid skills agent ID/),
+    assert.rejects(run('aloop', ['--agent', 'codex', '--agent', 'claude-code']), /valid skills agent ID/),
+    assert.rejects(run('aloop-eval', ['--task-file', 'plan.md']), /Unknown option/),
+  ]);
+  const badRuns = Promise.all(
+    badContents.map(async (bad, index) => {
+      const dir = badDirs[index];
+      const file = index === 0 ? instructions : join(dir, 'AGENTS.md');
+      await writeFile(file, bad);
+      await assert.rejects(run('aloop', selected, '', {}, dir), /markers|valid UTF-8/);
+      assert.deepEqual(await readFile(file), Buffer.from(bad));
+      assert.deepEqual(await readdir(dir), ['AGENTS.md']);
+    }),
+  );
+
+  const [{ stdout: evalUsage }] = await Promise.all([evalUsageRun, evalUnknownRun]);
+  assert.match(evalUsage, /^Usage: aloop-eval agents install/);
+  await Promise.all([helpRuns, invalidRuns, badRuns]);
   assert.deepEqual(await readdir(cwd), ['AGENTS.md']);
   await assert.rejects(stat(log), { code: 'ENOENT' });
 });
@@ -330,7 +346,10 @@ test('Windows npx resolution uses .exe directly, runs the npm CLI entry through 
         const destination = join(cwd, 'installed skills', agent, skill);
         fsPromises.mkdirSync(destination, { recursive: true });
         fsPromises.copyFileSync(join(source, 'SKILL.md'), join(destination, 'SKILL.md'));
-        child.stdout.emit('data', JSON.stringify([{ name: skill, status: 'installed', mode: 'copy', scope: 'project', agents: [agent] }]));
+        child.stdout.emit(
+          'data',
+          JSON.stringify([{ name: skill, status: 'installed', mode: 'copy', scope: 'project', agents: [agent] }]),
+        );
         child.emit('close', 0, null);
       });
       return child;
@@ -343,7 +362,10 @@ test('Windows npx resolution uses .exe directly, runs the npm CLI entry through 
   }
   const exactOut = collector();
   assert.equal(await setup(exact, exactOut), 0, JSON.stringify(exactOut.lines));
-  assert.deepEqual(exactOut.lines, { logs: [`Installed aloop-usage and updated ${join(exact.project, 'AGENTS.md')}.`], errors: [] });
+  assert.deepEqual(exactOut.lines, {
+    logs: [`Installed aloop-usage and updated ${join(exact.project, 'AGENTS.md')}.`],
+    errors: [],
+  });
   assert.equal(await readFile(join(exact.project, 'AGENTS.md'), 'utf8'), expectedInstructions);
   assert.deepEqual(JSON.parse((await readFile(exact.log, 'utf8')).trim()), { args: expectedArgs, cwd: exact.project });
 
@@ -351,7 +373,10 @@ test('Windows npx resolution uses .exe directly, runs the npm CLI entry through 
   const shim = await workspace({ shim: 'bin\\npx.CMD', entry: 'file' });
   const shimOut = collector();
   assert.equal(await setup(shim, shimOut), 0);
-  assert.deepEqual(shimOut.lines, { logs: [`Installed aloop-usage and updated ${join(shim.project, 'AGENTS.md')}.`], errors: [] });
+  assert.deepEqual(shimOut.lines, {
+    logs: [`Installed aloop-usage and updated ${join(shim.project, 'AGENTS.md')}.`],
+    errors: [],
+  });
   assert.equal(await readFile(join(shim.project, 'AGENTS.md'), 'utf8'), expectedInstructions);
   assert.equal(
     await readFile(join(shim.project, 'installed skills', 'codex', 'aloop-usage', 'SKILL.md'), 'utf8'),

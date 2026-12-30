@@ -1,6 +1,6 @@
 ---
 title: Operational run commands
-description: Inspect, replay, cancel, clean up, diagnose aloop runs, and run local quality checks.
+description: Inspect, replay, cancel, reconcile, clean up, diagnose aloop runs, and run local quality checks.
 ---
 
 # Operational run commands
@@ -116,6 +116,48 @@ aloop cancel my-spec --json
 ```
 
 `cancel` works only on an active run. It stops the runner and its recorded command, including its process group where supported. For hermetic phases it also removes the named container and verifies that the runtime reports it gone. It then records `status: "cancelled"` and `cancelReason: "cancelled by operator"` and releases the run lock. When the [decision hook](decision-hook.md) is enabled, it also closes the run's open incidents with an `abandoned` resolution. If termination doesn't finish, the command fails and keeps the lock, so a process that's still running can't be mistaken for a cancelled one. If the process identity couldn't be verified when the lock was taken, cancel refuses to signal the process, keeps the lock, and reports that it has no verified identity. See [Process identity](platform.md#process-identity). The run directory, manifest, logs, and worktree are kept for inspection.
+
+## Reconciling run outcomes
+
+A run's `status` says how aloop stopped. It doesn't say what happened to the work afterwards: a `stalled` run's branch is often finished by hand and merged. `reconcile` reads each run's pull request and reports how it ended.
+
+```sh
+aloop reconcile                 # preview every run
+aloop reconcile my-spec --json  # preview one run
+aloop reconcile --yes           # record the outcomes
+```
+
+Without `--yes` nothing is written, and `--dry-run` asks for the same preview explicitly. With `--yes`, the outcome is added to `state.json` as `outcome`. `status`, the stall reason, `updatedAt`, and the manifest are left as they were, and `aloop status` adds an `outcome` line. When the [decision hook](decision-hook.md) is enabled, the run's open incidents are also closed.
+
+| Outcome     | Recorded when                                                                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `merged`    | The run's pull request merged, or the run's last commit is already on the remote-tracking base without a matching pull request.                                          |
+| `closed`    | The run's pull request was closed without merging.                                                                                                                       |
+| `abandoned` | No pull request exists, the run has been idle for `--abandon-after` days (default 14), and either it was cancelled or its branch is gone both locally and on the remote. |
+
+Anything else is left unresolved with a reason: an open pull request, a recent run, a branch that still exists, or a branch whose pull requests don't carry the run's commits.
+
+A matching branch name is never enough. `match.by` records what tied the pull request to the run:
+
+- `pr-url`: the URL the run recorded when it published. `match.commits` still counts how many of the run's commits the pull request holds.
+- `commit-sha`: the run's last commit, or all of its commits, are in the pull request.
+- `rebased-commits`: every commit is there by author time and subject, as after a rebase. Each pull request commit counts for one run commit only, and a copy the run itself replaced by amending or rebasing isn't counted.
+- `base-ancestor`: the commits are on the base branch.
+
+A branch pull request that holds only some of the run's commits doesn't count. A squash merge still matches, because the pull request keeps its own commit list. Fetch first if you want the base-branch check to see recent merges; `reconcile` doesn't fetch.
+
+Runs that already have an outcome are skipped; `--refresh` looks again. If a refresh finds the pull request open again, `--yes` removes the recorded outcome; incidents the earlier outcome closed stay closed. A lookup that fails leaves the outcome as it was. Active runs are always skipped, and the run stays locked while its outcome is written and its incidents are closed. A run that can't be read or written, or whose incidents can't be closed, is reported on its own and gets no outcome, so the next run tries it again; the others still are. Resuming a run removes its outcome.
+
+### Findings a merged run still carried
+
+A run that stopped with blocking review findings, typically at the round cap, may have been merged anyway. A run with no repair phase takes them from its latest changes-requested verdict. For each of those findings, `reconcile` compares the reviewed commit with what merged (the merge commit if it's local, otherwise the pull request's head):
+
+- `unfixed`: the named file merged exactly as reviewed. A fix in another file, or an action outside the code such as a manual verification, isn't detected.
+- `unclear`: everything else, including a changed file. The reason says whether lines near the finding changed. Deciding whether that answers the finding takes a reader.
+
+Nothing is ever reported as fixed. The JSON output carries `reviewedSha`, `mergedSha`, and each finding's file, line, and text under `outcome.findings`, enough to file a debt entry or write an [`aloop-eval`](eval.md) case.
+
+`reconcile` needs a publish backend that can list pull requests and their commits. The built-in GitHub backend can; see [Custom backends](publishing.md#custom-backends). It exits with 1 if any run couldn't be checked.
 
 ## Cleaning completed runs
 

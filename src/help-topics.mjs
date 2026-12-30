@@ -43,6 +43,12 @@ export const COMMAND_MANUALS = {
     ],
   },
   clean: { sections: [['operations', 'Cleaning completed runs']] },
+  reconcile: {
+    sections: [
+      ['operations', 'Reconciling run outcomes'],
+      ['run-state', 'Artefacts'],
+    ],
+  },
   metrics: {
     sections: [
       ['loop', 'Run metrics'],
@@ -50,6 +56,7 @@ export const COMMAND_MANUALS = {
       ['metrics', 'What the metrics mean'],
     ],
   },
+  usage: { sections: [['metrics', 'Engine usage ledger']] },
   watch: {
     sections: [
       ['operations', 'Watching runs'],

@@ -41,6 +41,8 @@ test('run metrics aggregate phase usage and reviewer convergence', () => {
     durationMs: 175,
     tokens: 28,
     cost: 0.28,
+    reportedTokens: 28,
+    reportedCost: 0.28,
     usageCoverage: {
       applicableEntries: 4,
       tokensReported: 4,
@@ -97,6 +99,8 @@ test('metrics preserve unknown usage while reporting duration', () => {
     durationMs: 42,
     tokens: null,
     cost: null,
+    reportedTokens: null,
+    reportedCost: null,
     usageCoverage: {
       applicableEntries: 0,
       tokensReported: 0,

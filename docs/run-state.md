@@ -16,6 +16,8 @@ Every real run saves durable artefacts in `.loop/runs/<slug>/` in the source rep
 - cached repeated-blocker `judgements` keyed by verdict phase and round, including the reviewed SHA and decision;
 - `unresolvedFindings` when an operator selected the recorded repeated-blockers override;
 - the resolved branch and worktree;
+- why the run is stalled (`stalled`: the phase and a reason), set by every stall, including a crash. `phase` is null when the run failed before entering one;
+- how the run ended (`outcome`), once [`aloop reconcile --yes`](operations.md#reconciling-run-outcomes) has recorded it. It doesn't change `status` or `stalled`, and a resume removes it;
 - the latest network incident (`network`: phase, source, `lostAt`, `lastSignalAt`, `restoredAt`, and the diagnostic), which `aloop status`, `inspect`, and `watch` report;
 - the chosen prompt preset and the directory its paths were resolved from;
 - anything else needed to resume the same run.
@@ -28,7 +30,9 @@ A saved preset is reused on `--resume`, and a conflicting `--preset` is rejected
 
 Named-agent settings round-trip through saved `agentSettings`. Agent manifest entries include `engine.agent` and `agentStatus` (`native`, `confirmed`, `unconfirmed`, `inline`, `unresolved`, `unsupported`). Inline entries record `agentSource: { path, hash }`; their prompt hashes and replay inputs include the role prefix. See [Named agents](agents.md).
 
-**`manifest.json`** records the resolved task, branch, repository, and worktree once planning is done, then one entry per phase invocation. Logs, verdicts, and repair responses are stored beside it. The `pr-description` phase writes `pr.md` in the run directory. A successful `publish` phase records the verified PR URL and metadata in the manifest and state. The manifest points to `snapshot.json`.
+**`manifest.json`** records the resolved task, branch, repository, and worktree once planning is done, then one entry per phase invocation. An entry that stalled carries `stallReason`, so the reason stays in the history after a later attempt replaces `state.stalled`. Logs, verdicts, and repair responses are stored beside it. The `pr-description` phase writes `pr.md` in the run directory. A successful `publish` phase records the verified PR URL and metadata in the manifest and state. The manifest points to `snapshot.json`.
+
+An agent entry has `tokens` and `cost` when the engine reported them, and `quota` when it reported the account's remaining quota. An attempt that hit a usage limit records `failure.usageLimit` with `kind`, `at`, `resetsAt` and `detail`, including one that handed the phase to a fallback engine. See [Cost and quality metrics](metrics.md#how-usage-is-captured).
 
 Judge decisions, including skipped ones, are manifest entries with role `judge`. An invoked judge's entry includes the transport, decision, duration, and any failure. See [Repeated-blocker judge](judge.md#observability). A `review-override` entry records the exceptional `repeated-blockers` continuation and the exact unresolved findings. Cached judgements let an unchanged resume re-stall without invoking a decision model again.
 

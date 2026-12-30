@@ -98,21 +98,58 @@ if (prompt.includes('documentation-as-built')) {
 });
 
 test('a missing or malformed PR description stalls and can resume', async () => {
+  const useShell = process.platform !== 'win32';
   for (const mode of ['missing', 'malformed']) {
     const worktreeRoot = await mkdtemp(join(tmpdir(), `loop-pr-description-${mode}-trees-`));
     const { root, workItem } = await repoFixture({
       config: `export default {
-  gate: [{ argv: ['node', '-e', 'process.exit(0)'] }],
+  gate: [{ argv: ['git', 'status', '--porcelain'] }],
   worktreeRoot: ${JSON.stringify(worktreeRoot)},
   phases: ['gate', 'review', 'pr-description'],
 };
 `,
     });
     const binDir = await mkdtemp(join(tmpdir(), `loop-pr-description-${mode}-`));
-    await stubCommand(
-      binDir,
-      'claude',
-      `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+    if (useShell) {
+      await writeFile(
+        join(binDir, 'claude'),
+        `#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  printf 'fixture-claude 1.0.0\\n'
+  exit 0
+fi
+prompt=$(cat)
+case "$prompt" in
+  *"Take on the role of a senior developer"*)
+    printf '%s' '{"verdict":"APPROVED","blocking":[],"nits":[]}' > "$FIXTURE_VERDICT_PATH"
+    ;;
+  *"Write \\\`"*)
+    case "$prompt" in
+      *pr.md*)
+        attempts="$FIXTURE_DESCRIPTION_ATTEMPTS"
+        if [ -f "$attempts" ]; then
+          attempt=$(( $(cat "$attempts") + 1 ))
+        else
+          attempt=1
+        fi
+        printf '%s\\n' "$attempt" > "$attempts"
+        if [ "$attempt" -ge 2 ]; then
+          printf 'Title: Resumed description\\n\\nThe description is valid.\\n' > "$FIXTURE_PR_PATH"
+        elif [ "\${DESCRIPTION_MODE:-}" = "malformed" ]; then
+          printf 'not a valid PR description\\n' > "$FIXTURE_PR_PATH"
+        fi
+        ;;
+    esac
+    ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+    } else {
+      await stubCommand(
+        binDir,
+        'claude',
+        `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 if (process.argv[2] === '--version') process.exit(0);
@@ -130,7 +167,8 @@ if (prompt.includes('Take on the role of a senior developer')) {
   }
 }
 `,
-    );
+      );
+    }
 
     const originalPath = process.env.PATH;
     const originalMode = process.env.DESCRIPTION_MODE;

@@ -15,6 +15,7 @@ const commands = [
   'inspect',
   'replay',
   'metrics',
+  'usage',
   'cancel',
   'clean',
   'doctor',
@@ -27,8 +28,13 @@ const commands = [
 test('each aloop command prints its own help and relevant options', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'aloop-command-help-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  for (const command of commands) {
-    const { stdout, stderr } = await exec(process.execPath, [cli, command, '--help'], { cwd });
+  const results = await Promise.all(
+    commands.map(async (command) => ({
+      command,
+      ...(await exec(process.execPath, [cli, command, '--help'], { cwd })),
+    })),
+  );
+  for (const { command, stdout, stderr } of results) {
     assert.deepEqual(await readdir(cwd), [], `${command} help should leave no state or lock files`);
     assert.equal(stderr, '', `${command} help should not write to stderr`);
     assert.ok(stdout.startsWith(`Usage: aloop ${command}`), `${command} help should start with its usage`);

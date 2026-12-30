@@ -141,3 +141,23 @@ export function formatEngineFailure(entry) {
   }
   return parts.length ? `${lead}: ${parts.join(', ')}` : lead;
 }
+
+/**
+ * Why a run that threw is stalled, in one line: the usage limit, the engine's own
+ * account of the failure, the failed command's last stderr line, or the message.
+ */
+export function crashReason(error, entry = undefined) {
+  if (error?.usageLimit) {
+    return boundedText(`${entry?.engine?.name ?? 'engine'} usage limit: ${error.usageLimit.detail}`, 500);
+  }
+  const engine = formatEngineFailure(entry);
+  if (engine) return engine;
+  if (error?.command) {
+    const lead = error.timedOut ? 'command timed out' : `command failed with exit ${error.code ?? 'unknown'}`;
+    const last = String(error.stderr ?? '')
+      .split(/\r?\n/)
+      .findLast((line) => line.trim());
+    return boundedText(`${lead}: ${last?.trim() || error.command}`, 500);
+  }
+  return boundedText(error?.message ?? String(error), 500) || 'run failed without an error message';
+}

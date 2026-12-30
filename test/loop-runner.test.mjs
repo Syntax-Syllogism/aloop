@@ -211,6 +211,9 @@ test('an engine usage limit stalls with the reset time instead of a network loss
     { phase: 'implement', source: 'codex', resetsAt: '6:25 PM' },
   );
   assert.match(saved.stalled.reason, /usage limit reached/);
+  const manifest = JSON.parse(await readFile(join(root, '.loop', 'runs', 'ss-demo-feature', 'manifest.json'), 'utf8'));
+  const hit = manifest.phases.at(-1).failure.usageLimit;
+  assert.deepEqual([hit.kind, hit.resetsAt, hit.at], ['quota', '6:25 PM', saved.usageLimit.at]);
   assert.doesNotMatch(logs.join(''), /network:/);
   assert.match(logs.join(''), /usage: codex hit its usage limit\. It resets at 6:25 PM/);
   for (const command of ['status', 'inspect']) {

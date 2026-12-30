@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { computeRunMetrics } from './metrics.mjs';
+import { computeRunMetrics, formatUsageTotal } from './metrics.mjs';
 import { formatFindings } from './verdict.mjs';
 
 const ESC = '\x1b';
@@ -82,7 +82,7 @@ function renderFrame({ config, summary, state, activeName, recentLog, diff }) {
   }
   lines.push('');
   lines.push(
-    `Cost: duration=${formatValue(metrics.total.durationMs)}ms tokens=${formatValue(metrics.total.tokens)} cost=${formatValue(metrics.total.cost)}`,
+    `Cost: duration=${formatValue(metrics.total.durationMs)}ms tokens=${formatUsageTotal(metrics.total, 'tokens')} cost=${formatUsageTotal(metrics.total, 'cost')}`,
   );
   if (diff) {
     lines.push('');

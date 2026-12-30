@@ -342,9 +342,13 @@ function createOpencodeRenderer() {
  */
 export function createJsonlRenderer(
   renderEvent,
-  { summarizeResult } = /** @type {{summarizeResult?: (event: any) => object | null}} */ ({}),
+  { summarizeResult, readQuota } = /** @type {{
+    summarizeResult?: (event: any) => object | null,
+    readQuota?: (event: any) => import('./types.js').Quota | null,
+  }} */ ({}),
 ) {
   let pending = '';
+  let quota = null;
   let usage = null;
   let failure = null;
   const recordUsage = (event) => {
@@ -384,6 +388,7 @@ export function createJsonlRenderer(
     try {
       const event = JSON.parse(line);
       recordUsage(event);
+      quota = readQuota?.(event) ?? quota;
       failure = summarizeResult?.(event) ?? failure;
       return renderEvent(event);
     } catch {
@@ -404,6 +409,10 @@ export function createJsonlRenderer(
     },
     usage() {
       return usage;
+    },
+    /** The engine's latest report of the account's remaining quota, if it sends one. */
+    quota() {
+      return quota;
     },
     /** The adapter's condensed final result event, kept to explain a failed exit. */
     failure() {
@@ -458,8 +467,28 @@ const claudeAdapter = {
     for (const dir of addDirs) args.push('--add-dir', dir);
     return promptOverStdin('claude', args, prompt);
   },
-  createRenderer: () => createJsonlRenderer(renderClaudeEvent, { summarizeResult: summarizeClaudeResult }),
+  createRenderer: () =>
+    createJsonlRenderer(renderClaudeEvent, { summarizeResult: summarizeClaudeResult, readQuota: claudeQuota }),
 };
+
+/**
+ * The account windows in Claude's `rate_limit_event`: the share of each used so
+ * far (`utilization`, 0 to 1) and when it resets (epoch seconds).
+ *
+ * @returns {import('./types.js').Quota | null}
+ */
+function claudeQuota(event) {
+  if (event?.type !== 'rate_limit_event') return null;
+  const info = event.rate_limit_info;
+  const windows = Object.entries(info?.unifiedWindows ?? (info?.rateLimitType ? { [info.rateLimitType]: info } : {}))
+    .filter(([, window]) => Number.isFinite(window?.utilization))
+    .map(([name, window]) => ({
+      name,
+      usedPercent: Math.round(window.utilization * 100),
+      resetsAt: Number.isFinite(window.resetsAt) ? new Date(window.resetsAt * 1000).toISOString() : null,
+    }));
+  return windows.length ? { windows } : null;
+}
 
 /** @type {Adapter} */
 const codexAdapter = {
@@ -486,6 +515,12 @@ const codexAdapter = {
     if (agent.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(agent.effort)}`);
     for (const dir of addDirs) args.push('--add-dir', dir);
     return promptOverStdin('codex', args, prompt);
+  },
+  // `codex exec` prints its own total last on stderr: "tokens used", then the
+  // uncached input plus output. It reports no cost.
+  usage({ stderr = '' } = {}) {
+    const match = /(?:^|\n)tokens used\r?\n(\d[\d,]*)\s*$/.exec(stderr);
+    return match ? { tokens: Number(match[1].replaceAll(',', '')) } : undefined;
   },
 };
 

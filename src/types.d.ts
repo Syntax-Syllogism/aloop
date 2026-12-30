@@ -111,7 +111,8 @@ export interface Adapter {
   efforts?: string[];
   command(options: AdapterCommandOptions): AdapterCommand;
   version?: (options?: { agent?: Engine; cwd?: string }) => Promise<string | undefined>;
-  usage?: () => Usage | undefined;
+  /** Usage an engine reports outside its stdout stream; `stderr` is the tail of the run's stderr. */
+  usage?: (output?: { stderr?: string }) => Usage | undefined;
   createRenderer?: () => Renderer;
   /**
    * The agent cannot commit in a linked worktree (Codex's Windows sandbox
@@ -127,6 +128,8 @@ export interface Renderer {
   write(text: string): string;
   end(): string;
   usage?: () => Usage | undefined;
+  /** Remaining account quota the engine reported during the run. */
+  quota?: () => Quota | null;
   /** Condensed final result event of a failed engine run (see `src/failure.mjs`). */
   failure?: () => Record<string, unknown> | null;
 }
@@ -303,6 +306,11 @@ export interface Verdict {
   summary: string;
 }
 
+/** An account's remaining-quota report, as far as an engine exposes one. */
+export interface Quota {
+  windows: Array<{ name: string; usedPercent: number; resetsAt: string | null }>;
+}
+
 export interface Usage {
   tokens?: number;
   cost?: number;
@@ -324,6 +332,8 @@ export interface ManifestEntry {
   inputSha?: string;
   outputSha?: string;
   approvedSha?: string;
+  /** Why the run stalled on this attempt, set when `status` is `stalled`. */
+  stallReason?: string;
   /** Set on an attempt that hit a usage limit and handed the phase to a fallback engine. */
   fallback?: { name: string; model?: string; effort?: string; agent?: string };
   evidence?: EvidenceResult;

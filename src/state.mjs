@@ -421,6 +421,37 @@ export class RunState {
     await this.record({ phaseBaselines });
   }
 
+  /**
+   * Add `outcome` (how the run ended, from `aloop reconcile`) to a run nobody is
+   * working on. `beforeWrite` runs under the run lock; if it throws, nothing is
+   * written. Only state.json is rewritten, and `updatedAt` stays: the run
+   * itself did not change. Returns the saved data, or null when the run is locked
+   * or no longer matches `expected`.
+   */
+  static async recordOutcome(dir, outcome, expected, { beforeWrite = async (_data) => {} } = {}) {
+    let lockToken;
+    try {
+      lockToken = await RunState.acquireLock(dir, 'reconcile', undefined, { recover: false });
+    } catch (error) {
+      if (error instanceof RunLockedError) return null;
+      throw error;
+    }
+    try {
+      const path = join(dir, 'state.json');
+      const data = validateSchema(JSON.parse(await readFile(path, 'utf8')), 'state');
+      if (data.status !== expected.status || data.updatedAt !== expected.updatedAt) return null;
+      // Another reconcile writes without moving `updatedAt`.
+      if (data.outcome?.reconciledAt !== expected.outcome?.reconciledAt) return null;
+      await beforeWrite(data);
+      if (outcome) data.outcome = outcome;
+      else delete data.outcome;
+      await atomicWrite(path, `${JSON.stringify(data, null, 2)}\n`);
+      return data;
+    } finally {
+      await RunState.releaseLock(dir, lockToken);
+    }
+  }
+
   async record(patch) {
     Object.assign(this.data, patch);
     await this.save();

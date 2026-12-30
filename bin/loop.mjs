@@ -3,7 +3,7 @@ import { formatNetworkStatus, formatUsageLimitStatus } from '../src/network.mjs'
 
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { isMainEntrypoint } from '../src/entrypoint.mjs';
 import { readPackageVersion } from '../src/version.mjs';
 import { runAgentSetup, setupSummary, setupUsage } from '../src/agent-setup.mjs';
@@ -13,14 +13,17 @@ import {
   doctor,
   getAggregateMetrics,
   getRun,
+  getUsageLedger,
   init,
   inspectRun,
   listRuns,
+  reconcileRuns,
   replayRun,
   resolveRunsDir,
   watchRuns,
 } from '../src/operations.mjs';
-import { computeRunMetrics } from '../src/metrics.mjs';
+import { computeRunMetrics, formatUsageTotal } from '../src/metrics.mjs';
+import { QUOTA_SOURCES } from '../src/ledger.mjs';
 import { formatWatchEvent } from '../src/watch-format.mjs';
 import { runLoop } from '../src/pipeline.mjs';
 import {
@@ -42,8 +45,10 @@ const commands = new Set([
   'replay',
   'cancel',
   'clean',
+  'reconcile',
   'doctor',
   'metrics',
+  'usage',
   'init',
   'watch',
   'help',
@@ -78,6 +83,13 @@ const OPTION_BLOCKS = {
     '      --config <path>     Load loop configuration from this file',
     '      --json              Emit machine-readable JSON',
   ],
+  reconcile: [
+    '      --json              Emit machine-readable JSON',
+    '  -y, --yes               Record the outcomes (default is a preview)',
+    '      --dry-run           Preview even when --yes is given',
+    '      --refresh           Look again at runs that already have an outcome',
+    '      --abandon-after <n> Idle days before a run without a PR is abandoned (default: 14)',
+  ],
   watch: [
     '      --repo <path>       Repository to watch (repeatable; default: cwd)',
     '      --interval <secs>   Poll interval, at least 1 second (default: 15)',
@@ -90,6 +102,10 @@ const OPTION_BLOCKS = {
   init: [
     '      --preset <name>     Seed init from a bundled preset (work-item, maintenance-bot)',
     '      --force             Overwrite existing scaffold files',
+  ],
+  usage: [
+    '      --days <n>          Count only calls from the last n days',
+    '      --live              Also ask engines that offer a quota command (agy)',
   ],
   help: ['  -a, --all               List commands and guides', '  -g, --guides            List guides only'],
   run: [
@@ -141,11 +157,21 @@ const COMMAND_HELP = {
     optionGroups: ['config', 'json'],
   },
   metrics: { usage: 'metrics', summary: 'Show aggregate metrics across runs', optionGroups: ['config', 'json'] },
+  usage: {
+    usage: 'usage [repo...]',
+    summary: 'Show consumption, limit hits, and quota per engine',
+    optionGroups: ['config', 'json', 'usage'],
+  },
   cancel: { usage: 'cancel <name>', summary: 'Stop a run and release its lock', optionGroups: ['config', 'json'] },
   clean: {
     usage: 'clean',
     summary: 'Preview/remove completed runs older than 30 days',
     optionGroups: ['config', 'clean'],
+  },
+  reconcile: {
+    usage: 'reconcile [names...]',
+    summary: 'Record how runs ended from their pull requests',
+    optionGroups: ['config', 'reconcile'],
   },
   doctor: { usage: 'doctor', summary: 'Check configuration and local tooling', optionGroups: ['doctor'] },
   watch: {
@@ -218,7 +244,11 @@ export function parseLoopArgs(argv) {
       'dry-run': { type: 'boolean' },
       json: { type: 'boolean' },
       metrics: { type: 'boolean' },
+      days: { type: 'string' },
+      live: { type: 'boolean' },
       'older-than': { type: 'string' },
+      'abandon-after': { type: 'string' },
+      refresh: { type: 'boolean' },
       preset: { type: 'string' },
       force: { type: 'boolean' },
       branches: { type: 'boolean' },
@@ -250,6 +280,20 @@ export function parseLoopArgs(argv) {
   const olderThanDays = values['older-than'] === undefined ? undefined : Number(values['older-than']);
   if (olderThanDays !== undefined && (!Number.isFinite(olderThanDays) || olderThanDays < 0)) {
     throw new Error('--older-than must be a non-negative number of days');
+  }
+  const days = values.days === undefined ? undefined : Number(values.days);
+  if (days !== undefined && !(Number.isFinite(days) && days > 0)) {
+    throw new Error('--days must be a positive number');
+  }
+  if (command !== 'usage' && (values.days !== undefined || values.live)) {
+    throw new Error('--days and --live are only valid with usage');
+  }
+  const abandonAfterDays = values['abandon-after'] === undefined ? undefined : Number(values['abandon-after']);
+  if (abandonAfterDays !== undefined && (!Number.isFinite(abandonAfterDays) || abandonAfterDays < 0)) {
+    throw new Error('--abandon-after must be a non-negative number of days');
+  }
+  if (command !== 'reconcile' && (abandonAfterDays !== undefined || values.refresh)) {
+    throw new Error('--abandon-after and --refresh are only valid with reconcile');
   }
   const heartbeatMinutes = values.heartbeat === undefined ? undefined : Number(values.heartbeat);
   if (
@@ -284,8 +328,9 @@ export function parseLoopArgs(argv) {
     throw new Error('--format must be json or compact');
   }
   const [runName] = positionals;
+  const takesNames = command === 'watch' || command === 'reconcile';
   if (
-    (command !== 'watch' && positionals.length > 1) ||
+    (!takesNames && command !== 'usage' && positionals.length > 1) ||
     (['status', 'inspect', 'replay', 'cancel'].includes(command) && !runName)
   ) {
     throw new Error(`${command} requires exactly one run name`);
@@ -293,7 +338,8 @@ export function parseLoopArgs(argv) {
   if (
     command !== 'run' &&
     command !== 'help' &&
-    command !== 'watch' &&
+    !takesNames &&
+    command !== 'usage' &&
     !['status', 'inspect', 'replay', 'cancel'].includes(command) &&
     positionals.length
   ) {
@@ -302,7 +348,10 @@ export function parseLoopArgs(argv) {
   return {
     command,
     runName,
-    runNames: command === 'watch' ? positionals : undefined,
+    runNames: takesNames ? positionals : undefined,
+    repoPaths: command === 'usage' ? positionals : undefined,
+    days,
+    live: values.live,
     task: values.task,
     taskFile: values['task-file'],
     name: values.name,
@@ -337,6 +386,8 @@ export function parseLoopArgs(argv) {
     json: values.json,
     metrics: values.metrics,
     olderThanDays,
+    abandonAfterDays,
+    refresh: values.refresh,
     preset: values.preset,
     force: values.force,
     branches: values.branches,
@@ -587,8 +638,8 @@ function printList(runs, output = console, includeMetrics = false) {
     if (includeMetrics && run.metrics) {
       row.push(
         `${run.metrics.total.durationMs}ms`,
-        formatMetric(run.metrics.total.tokens),
-        formatMetric(run.metrics.total.cost),
+        formatUsageTotal(run.metrics.total, 'tokens'),
+        formatUsageTotal(run.metrics.total, 'cost'),
       );
     }
     output.log(row.join('\t'));
@@ -604,8 +655,8 @@ function formatJudgeMetrics(judge) {
 /** @param {OperationalOutput} [output] */
 function printMetricsLines(metrics, output = console) {
   output.log(`duration : ${metrics.total.durationMs}ms`);
-  output.log(`tokens   : ${formatMetric(metrics.total.tokens)}`);
-  output.log(`cost     : ${formatMetric(metrics.total.cost)}`);
+  output.log(`tokens   : ${formatUsageTotal(metrics.total, 'tokens')}`);
+  output.log(`cost     : ${formatUsageTotal(metrics.total, 'cost')}`);
   output.log(`catch    : ${formatMetric(metrics.reviewer.catchRate)}`);
   const judge = formatJudgeMetrics(metrics.judge);
   if (judge) output.log(`stalls   : ${judge}`);
@@ -647,6 +698,7 @@ function printStatus(run, output = console, metrics = null) {
   output.log(`branch   : ${run.branch ?? '-'}`);
   output.log(`updated  : ${run.updatedAt ?? run.startedAt ?? '-'}`);
   output.log(`PR       : ${run.prUrl ?? '-'}`);
+  if (run.outcome) output.log(`outcome  : ${run.outcome.state} (${run.outcome.reason})`);
   if (metrics) printMetricsLines(metrics, output);
 }
 
@@ -654,12 +706,100 @@ function printStatus(run, output = console, metrics = null) {
 function printAggregate(metrics, output = console) {
   output.log(`runs        : ${metrics.runs}`);
   output.log(`duration    : ${metrics.total.durationMs}ms`);
-  output.log(`tokens      : ${formatMetric(metrics.total.tokens)}`);
-  output.log(`cost        : ${formatMetric(metrics.total.cost)}`);
+  output.log(`tokens      : ${formatUsageTotal(metrics.total, 'tokens')}`);
+  output.log(`cost        : ${formatUsageTotal(metrics.total, 'cost')}`);
   output.log(`convergence : ${formatMetric(metrics.convergence.convergenceRate)}`);
   output.log(`catch       : ${formatMetric(metrics.reviewer.catchRate)}`);
   const judge = formatJudgeMetrics(metrics.judge);
   if (judge) output.log(`stalls      : ${judge}`);
+}
+
+function formatQuota(row, now) {
+  if (!row.quota && row.liveUnavailable) return 'live reading unavailable';
+  if (!row.quota) return QUOTA_SOURCES[row.engine] ?? 'not exposed by this engine';
+  const windows = row.quota.windows.map(({ name, usedPercent, resetsAt }) => {
+    if (resetsAt && Date.parse(resetsAt) <= now) return `${name} has reset since this reading`;
+    return `${name} ${usedPercent}% used${resetsAt ? `, resets ${resetsAt}` : ''}`;
+  });
+  return `${windows.join('; ')} (as of ${row.quota.asOf ?? '?'}, from ${row.quota.source})`;
+}
+
+/** @param {OperationalOutput} [output] */
+function printUsage(ledger, output = console, now = Date.now()) {
+  if (!ledger.engines.length) return output.log('No engine calls found.');
+  for (const row of ledger.engines) {
+    const total = {
+      tokens: row.tokensReported === row.calls ? row.tokens : null,
+      cost: row.calls && row.costReported === row.calls ? Number(row.cost.toFixed(4)) : null,
+      reportedTokens: row.tokens,
+      reportedCost: row.cost,
+      usageCoverage: {
+        applicableEntries: row.calls,
+        tokensReported: row.tokensReported,
+        costReported: row.costReported,
+      },
+    };
+    output.log(row.engine);
+    output.log(`  calls  : ${row.calls}`);
+    output.log(`  tokens : ${formatUsageTotal(total, 'tokens')}`);
+    output.log(`  cost   : ${formatUsageTotal(total, 'cost')}`);
+    const last = row.limitHits.at(-1);
+    output.log(
+      `  limits : ${
+        last
+          ? `${row.limitHits.length} hit(s); last ${last.at} in ${last.repo ? `${last.repo}/` : ''}${last.run} (${last.phase})${last.resetsAt ? `, resets ${last.resetsAt}` : ''}`
+          : 'none recorded'
+      }`,
+    );
+    output.log(`  quota  : ${formatQuota(row, now)}`);
+  }
+  output.log('Cost is the figure each engine computes itself, not a subscription bill.');
+}
+
+/** @param {OperationalOutput} [output] */
+function printReconcile(result, output = console) {
+  const active = result.runs.filter((run) => run.skipped === 'active').length;
+  const known = result.runs.filter((run) => run.skipped === 'reconciled').length;
+  const rows = result.runs.filter((run) => !run.skipped);
+  if (rows.length) output.log(['NAME', 'STATUS', 'OUTCOME', 'MATCH', 'DETAIL'].join('\t'));
+  for (const run of rows) {
+    const { outcome } = run;
+    const missing = outcome?.match?.commits.missing.length;
+    let detail = run.detail ?? outcome?.pr?.url ?? outcome?.reason ?? '-';
+    if (missing) detail += ` (${missing} of the run's commits are not in it)`;
+    if (run.clears) detail += ` (${run.applied ? 'cleared' : 'clears'} the recorded ${run.clears} outcome)`;
+    if (run.error) detail = `error: ${run.error}`;
+    output.log([run.name, run.status, outcome?.state ?? '-', outcome?.match?.by ?? '-', detail].join('\t'));
+  }
+
+  const open = rows.flatMap((run) =>
+    (run.outcome?.findings?.items ?? []).map((finding) => ({ name: run.name, ...finding })),
+  );
+  if (open.length) {
+    output.log('\nFindings still open when a merged run stopped (none can be confirmed fixed mechanically):');
+    for (const finding of open) {
+      const where = finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ''}` : '(no file)';
+      const issue = finding.issue.replace(/\s+/g, ' ').slice(0, 160);
+      output.log(`  ${finding.name}  ${finding.status.toUpperCase()}  ${where}  ${issue}`);
+      output.log(`      ${finding.reason}`);
+    }
+  }
+
+  const marked = rows.filter((run) => run.outcome);
+  const count = (state) => marked.filter((run) => run.outcome.state === state).length;
+  output.log(
+    `\n${count('merged')} merged, ${count('closed')} closed, ${count('abandoned')} abandoned, ` +
+      `${rows.length - marked.length} unresolved, ${known} already recorded, ${active} active.`,
+  );
+  const stale = rows.filter((run) => run.clears);
+  if (result.dryRun && (marked.length || stale.length)) {
+    const clears = stale.length ? ` and clear ${stale.length}` : '';
+    output.log(`Preview only: rerun with --yes to record ${marked.length} outcome(s)${clears}.`);
+  } else if (!result.dryRun) {
+    const cleared = stale.filter((run) => run.applied).length;
+    const clears = cleared ? ` Cleared ${cleared}.` : '';
+    output.log(`Recorded ${marked.filter((run) => run.applied).length} outcome(s).${clears}`);
+  }
 }
 
 /** @param {OperationalOutput} [output] */
@@ -753,6 +893,19 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
     else printAggregate(result, output);
     return result;
   }
+  if (args.command === 'usage') {
+    const paths = args.repoPaths?.length ? args.repoPaths : ['.'];
+    const runsDirs = [];
+    for (const path of paths) {
+      const { repoRoot, runsDir } = await resolveRunsDir(resolve(cwd, path), args.config);
+      runsDirs.push({ runsDir, ...(paths.length > 1 ? { repo: basename(repoRoot) } : {}) });
+    }
+    const since = args.days === undefined ? undefined : Date.now() - args.days * 86_400_000;
+    const result = await getUsageLedger(runsDirs, { since, live: args.live });
+    if (args.json) output.log(JSON.stringify(result, null, 2));
+    else printUsage(result, output);
+    return result;
+  }
   if (args.command === 'cancel') {
     const result = await cancelRun(args.runName, options);
     if (args.json) output.log(JSON.stringify(result, null, 2));
@@ -806,6 +959,18 @@ export async function runOperationalCommand(args, { cwd = process.cwd(), output 
         for (const detail of unmerged) output.log(`  ${detail.name}`);
       }
     }
+    return result;
+  }
+  if (args.command === 'reconcile') {
+    const result = await reconcileRuns({
+      ...options,
+      names: args.runNames,
+      apply: Boolean(args.yes && !args.dryRun),
+      refresh: args.refresh,
+      abandonAfterDays: args.abandonAfterDays,
+    });
+    if (args.json) output.log(JSON.stringify(result, null, 2));
+    else printReconcile(result, output);
     return result;
   }
   if (args.command === 'doctor') {
@@ -868,6 +1033,9 @@ async function main(argv) {
       const result = await runOperationalCommand(args);
       if (args.command === 'doctor' && !(/** @type {any} */ (result).ok)) process.exitCode = 1;
       if (args.command === 'clean' && /** @type {any} */ (result).errors?.length) process.exitCode = 1;
+      if (args.command === 'reconcile' && /** @type {any} */ (result).runs.some((run) => run.error)) {
+        process.exitCode = 1;
+      }
     }
   } catch (error) {
     console.error(error.message);

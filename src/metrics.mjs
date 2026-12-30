@@ -17,13 +17,27 @@ function sumKnown(entries, field) {
   return entries.reduce((total, entry) => total + entry[field], 0);
 }
 
+// The part of a total that engines did report. Never a stand-in for the total:
+// read it with the usage coverage beside it.
+function sumReported(values) {
+  const known = values.filter((value) => finiteNumber(value) !== null);
+  return known.length ? known.reduce((total, value) => total + value, 0) : null;
+}
+
+function reportedUsage(entries) {
+  return {
+    reportedTokens: sumReported(entries.map((entry) => entry.tokens)),
+    reportedCost: sumReported(entries.map((entry) => entry.cost)),
+  };
+}
+
 // Judge decisions and review overrides are bookkeeping for the review phase:
 // exclude them from phase activity and usage; report them in judge metrics.
 function isJudgeBookkeeping(entry) {
   return entry.role === 'judge' || entry.role === 'review-override';
 }
 
-function isUsageApplicable(entry) {
+export function isUsageApplicable(entry) {
   if (typeof entry.engineInvoked === 'boolean') return entry.engineInvoked;
   // Older runner manifests used a null engine for control records.
   return (
@@ -50,6 +64,24 @@ function usageCoverage(entries) {
   };
 }
 
+/**
+ * A run or aggregate total for people, or else the reported part of it with its
+ * coverage. Calls that reported nothing are never filled in.
+ */
+export function formatUsageTotal(total, field) {
+  if (total[field] !== null && total[field] !== undefined) return String(total[field]);
+  const { applicableEntries: calls, tokensReported, costReported } = total.usageCoverage;
+  if (!calls) return '- (no engine calls)';
+  const reported = total[field === 'tokens' ? 'reportedTokens' : 'reportedCost'];
+  if (reported === null) return `unreported (0 of ${calls} calls)`;
+  const count = field === 'tokens' ? tokensReported : costReported;
+  const value = field === 'cost' ? Number(reported.toFixed(4)) : reported;
+  // A run with no engine calls has no strict total, which leaves a sum across
+  // runs unknown even though every call reported.
+  if (count === calls) return String(value);
+  return `${value} (partial: ${count} of ${calls} calls)`;
+}
+
 function roundFor(entry) {
   if (Number.isInteger(entry.round) && entry.round > 0) return entry.round;
   const artifact = (entry.artifacts ?? []).find((path) => /verdict-round-\d+\.json$/.test(path));
@@ -72,6 +104,8 @@ function phaseSummary(name, entries) {
     durationMs: attempts.reduce((total, entry) => total + (finiteNumber(entry.durationMs) ?? 0), 0),
     tokens: sumKnown(attempts.filter(isUsageApplicable), 'tokens'),
     cost: sumKnown(attempts.filter(isUsageApplicable), 'cost'),
+    ...reportedUsage(attempts.filter(isUsageApplicable)),
+    usageCoverage: usageCoverage(attempts),
   };
 }
 
@@ -81,6 +115,7 @@ function usageTotals(entries) {
     durationMs: entries.reduce((total, entry) => total + (finiteNumber(entry.durationMs) ?? 0), 0),
     tokens: sumKnown(applicableEntries, 'tokens'),
     cost: sumKnown(applicableEntries, 'cost'),
+    ...reportedUsage(applicableEntries),
     usageCoverage: usageCoverage(entries),
   };
 }
@@ -196,15 +231,18 @@ function aggregatePhase(name, summaries) {
     cost: summaries.every((summary) => summary.cost !== null)
       ? summaries.reduce((total, summary) => total + summary.cost, 0)
       : null,
+    reportedTokens: sumReported(summaries.map((summary) => summary.reportedTokens)),
+    reportedCost: sumReported(summaries.map((summary) => summary.reportedCost)),
+    usageCoverage: aggregateUsageCoverage(summaries),
   };
 }
 
-function aggregateUsageCoverage(runMetrics) {
-  const coverage = runMetrics.reduce(
-    (totals, metrics) => ({
-      applicableEntries: totals.applicableEntries + metrics.total.usageCoverage.applicableEntries,
-      tokensReported: totals.tokensReported + metrics.total.usageCoverage.tokensReported,
-      costReported: totals.costReported + metrics.total.usageCoverage.costReported,
+function aggregateUsageCoverage(summaries) {
+  const coverage = summaries.reduce(
+    (totals, { usageCoverage: part }) => ({
+      applicableEntries: totals.applicableEntries + part.applicableEntries,
+      tokensReported: totals.tokensReported + part.tokensReported,
+      costReported: totals.costReported + part.costReported,
     }),
     { applicableEntries: 0, tokensReported: 0, costReported: 0 },
   );
@@ -256,7 +294,9 @@ export function computeAggregateMetrics(manifests) {
       cost: runMetrics.every((metrics) => metrics.total.cost !== null)
         ? runMetrics.reduce((total, metrics) => total + metrics.total.cost, 0)
         : null,
-      usageCoverage: aggregateUsageCoverage(runMetrics),
+      reportedTokens: sumReported(runMetrics.map((metrics) => metrics.total.reportedTokens)),
+      reportedCost: sumReported(runMetrics.map((metrics) => metrics.total.reportedCost)),
+      usageCoverage: aggregateUsageCoverage(runMetrics.map((metrics) => metrics.total)),
     },
     phases,
     phaseMetrics: phases,

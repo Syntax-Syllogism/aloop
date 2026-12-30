@@ -307,7 +307,8 @@ async function executeAgentCommand({
     if (resolvedAgentStatus === 'unconfirmed')
       await warn(agentDiagnostic('agent-unconfirmed', phase.name, agent.name, agent.agent));
   }
-  const usage = renderer.usage?.() ?? adapter.usage?.() ?? null;
+  const usage = renderer.usage?.() ?? adapter.usage?.({ stderr: stderrSeen }) ?? null;
+  const quota = renderer.quota?.() ?? null;
   // Claude exits 1 when auto mode could not check an action it then skipped,
   // even though the turn completed. Treat that exit as a warning and let the
   // phase's postconditions (artifacts, gate, review) decide the outcome.
@@ -333,6 +334,7 @@ async function executeAgentCommand({
     commandError,
     engineFailure,
     usage,
+    quota,
     uncheckedWarning,
     network,
   };
@@ -365,6 +367,7 @@ async function checkAgentOutcomeAndRecord({
   commandError,
   engineFailure,
   usage,
+  quota,
   uncheckedWarning,
   network,
   fallbackTo,
@@ -458,6 +461,7 @@ async function checkAgentOutcomeAndRecord({
     durationMs: Math.round(performance.now() - started),
     ...(usage?.tokens !== undefined ? { tokens: usage.tokens } : {}),
     ...(usage?.cost !== undefined ? { cost: usage.cost } : {}),
+    ...(quota ? { quota } : {}),
     ...(runnerCommit ? { runnerCommit } : {}),
     ...(commandError
       ? {
@@ -468,7 +472,16 @@ async function checkAgentOutcomeAndRecord({
             timedOut: Boolean(commandError.timedOut),
             ...(commandError.networkStall ? { reason: commandError.message } : {}),
             ...(engineFailure ? { engine: engineFailure } : {}),
-            ...(usageLimit ? { usageLimit: { kind: usageLimit.kind, detail: usageLimit.detail } } : {}),
+            ...(usageLimit
+              ? {
+                  usageLimit: {
+                    kind: usageLimit.kind,
+                    at: usageLimit.at,
+                    resetsAt: usageLimit.resetsAt,
+                    detail: usageLimit.detail,
+                  },
+                }
+              : {}),
           },
           ...(fallingBack ? { fallback: engineRecord(fallbackTo) } : {}),
         }
@@ -618,6 +631,7 @@ async function runAgentAttempt(phase, ctx, variables, agent, { fallbackTo = null
       commandError: executionResult.commandError,
       engineFailure: executionResult.engineFailure,
       usage: executionResult.usage,
+      quota: executionResult.quota,
       uncheckedWarning: executionResult.uncheckedWarning,
       network: executionResult.network,
       fallbackTo,

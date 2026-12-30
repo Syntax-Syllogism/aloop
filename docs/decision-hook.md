@@ -156,11 +156,11 @@ A resolution record closes every still-open incident key for the same `repo` and
 }
 ```
 
-A completed run records `resolved` with `run completed`; `aloop cancel` records `abandoned` with `run cancelled by operator`.
+[`aloop reconcile --yes`](operations.md#reconciling-run-outcomes) records `resolved` for a merged run and `abandoned` for a closed or abandoned one, with a reason starting `reconciled:`. A completed run records `resolved` with `run completed`; `aloop cancel` records `abandoned` with `run cancelled by operator`.
 
 ## Failure handling
 
-Hook failures never change the run result or CLI exit status. An unavailable inbox is recorded in `consulted`, and an unwritable spool or other hook error is returned to the caller. Run and resume exits log it as a `decision hook: <message>` warning. `aloop cancel` logs the same warning when its resolution cannot be written and still completes.
+Hook failures never change the run result or the run's CLI exit status. An unavailable inbox is recorded in `consulted`, and an unwritable spool or other hook error is returned to the caller. Run and resume exits log it as a `decision hook: <message>` warning. `aloop cancel` logs the same warning when its resolution cannot be written and still completes. [`aloop reconcile --yes`](operations.md#reconciling-run-outcomes) is the exception: it reports the error on that run, records no outcome for it, and exits with 1, so a later run retries.
 
 ## Consumer contract
 

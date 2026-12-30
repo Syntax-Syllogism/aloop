@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-30
+
+### Added
+
+- `aloop reconcile` reads each run's pull request and reports whether the run was merged, closed or abandoned. It previews by default; `--yes` records the outcome on the run. For merged runs that stopped with blocking findings, each finding is reported as unfixed or unclear
+- `aloop usage` shows calls, reported tokens and cost, usage limits hit with their reset times, and remaining account quota where it can be read, per engine, from saved runs
+- Stalled and crashed runs keep the reason they stopped
+
+### Changed
+
+- When some calls report no usage, metrics now print the reported part with its coverage, such as `1200 (partial: 2 of 3 calls)`, instead of `?`
+
+### Fixed
+
+- Record Codex token usage, which Codex prints on stderr
+- Keep the reset day of a usage limit that resets on another date
+
 ## [0.17.2] - 2026-12-30
 
 ### Fixed

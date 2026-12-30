@@ -15,6 +15,7 @@ import { formatCommands, loadConfig, normalizeCommandEntry, normalizeCommandList
 import { recordRunIncident } from './decision-hook.mjs';
 import { evidenceMarkdown, latestEvidence } from './evidence.mjs';
 import { runEvidence } from './evidence-phase.mjs';
+import { boundedText, crashReason } from './failure.mjs';
 import { GitFacade } from './git.mjs';
 import { hermeticEnvironment, hermeticRuntimes, hermeticSnapshot, runPhaseCommand } from './hermetic.mjs';
 import { canonicalizeConfig, hashConfig } from './manifest.mjs';
@@ -755,10 +756,25 @@ function startRenderer({ kind, args, config, state, network, summary = undefined
   return renderer;
 }
 
-async function reportRun({ summary, network, state, stopRenderer }) {
+/**
+ * The manifest entry this invocation marked stalled: the named phase's, else the
+ * last one. Entries from earlier attempts are left alone.
+ */
+function stalledEntry(state, phase, startIndex) {
+  const stalled = state.manifest.entries.slice(startIndex).filter((entry) => entry.status === 'stalled');
+  return stalled.findLast((entry) => entry.phase === phase) ?? stalled.at(-1);
+}
+
+/** Keep the reason in per-phase history too; `state.stalled` only holds the latest. */
+function setStallReason(entry, reason) {
+  if (entry) entry.stallReason = boundedText(reason ?? '', 500) || 'stalled without a recorded reason';
+}
+
+async function reportRun({ summary, network, state, stopRenderer, entriesAtStart }) {
   if (summary.stalled) {
     const reason = network.failure(summary.stalled.phase, state.data.phaseStartedAt);
     if (reason) summary.stalled.reason = reason;
+    setStallReason(stalledEntry(state, summary.stalled.phase, entriesAtStart), summary.stalled.reason);
   }
   // Keep the last entered phase and its start time for completed or stalled runs.
   await state.record({
@@ -821,6 +837,9 @@ export async function runLoop(options = {}) {
   });
 
   let runStarted = false;
+  // Where this invocation began, to tell its phases from an earlier attempt's.
+  const entriesAtStart = state.manifest.entries.length;
+  const phaseStartedBefore = state.data.phaseStartedAt;
   // A minimal runtime covers terminal failures before the full phase context
   // exists, such as agent-setting or worktree preparation errors.
   /** @type {any} */
@@ -881,7 +900,13 @@ export async function runLoop(options = {}) {
         await state.record({ taskFile });
       }
     }
-    await state.record({ status: 'running', preset, presetCwd: preset ? presetResolutionCwd : null });
+    await state.record({
+      status: 'running',
+      preset,
+      presetCwd: preset ? presetResolutionCwd : null,
+      // A resumed run has not ended any more; reconcile will look again.
+      ...(state.data.outcome ? { outcome: undefined } : {}),
+    });
     runStarted = true;
 
     const { agentSettings, engineOverrides } = await resolveAgentSettings({ args, config, state, cwd });
@@ -1044,17 +1069,17 @@ export async function runLoop(options = {}) {
       if (outcome?.error) log(`  decision hook: ${outcome.error}`);
     });
 
-    await reportRun({ summary, network, state, stopRenderer: stopActiveRenderer });
+    await reportRun({ summary, network, state, stopRenderer: stopActiveRenderer, entriesAtStart });
     return summary;
   } catch (error) {
     // A crash also retains the phase that was running for later inspection.
     if (runStarted && !args.dryRun) {
-      await state
-        .record({
-          status: 'stalled',
-          ...(error.networkStall ? { stalled: error.networkStall } : {}),
-        })
-        .catch(() => {});
+      // Null when the run failed before entering a phase.
+      const phase = state.data.phaseStartedAt === phaseStartedBefore ? null : state.data.currentPhase;
+      const entry = stalledEntry(state, phase, entriesAtStart);
+      const stalled = error.networkStall ?? { phase, reason: crashReason(error, entry) };
+      setStallReason(entry, stalled.reason);
+      await state.record({ status: 'stalled', stalled }).catch(() => {});
       if (hookCtx) {
         const outcome = await recordRunIncident(hookCtx, {
           phase: state.data.currentPhase ?? error.phase?.name,

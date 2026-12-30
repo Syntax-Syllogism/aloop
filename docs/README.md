@@ -19,7 +19,7 @@ Installed CLI users can browse these guides with `aloop help -g` or print a guid
 - [Evidence scenarios](evidence.md): run project commands against the reviewed commit and surface their results.
 - [Scripted CLI evidence](self-evidence.md): exercise aloop end to end using local Git fixtures.
 - [Cost and quality metrics](metrics.md): usage, duration, convergence, stalls, and reviewer measurements for saved runs.
-- [Operational run commands](operations.md): list, inspect, watch, replay, cancel, clean up, and diagnose runs, and run local quality checks.
+- [Operational run commands](operations.md): list, inspect, watch, replay, cancel, reconcile, clean up, and diagnose runs, and run local quality checks.
 - [Repeated-blocker judge](judge.md): the optional decision model that stops a review loop when blockers repeat, with its protocols, defaults, recipes, and overrides.
 - [Run state and recovery](run-state.md): what a run saves, resume protection, locking, and crash recovery.
 - [Evaluation harness](eval.md): run a task set across a model and config matrix and compare results.
